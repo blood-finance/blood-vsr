@@ -1,0 +1,707 @@
+namespace blood_vsr
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ClientKey {
+    client_id: u64
+    request_num: u64
+}
+
+@derive(Eq, Show)
+priv struct DoViewChangeRecord {
+    replica_id: u64
+    old_normal_view: u64
+    op_num: u64
+    commit_num: u64
+    log: Vec<LogEntry>
+}
+
+priv fn vec_contains_u64(xs: [u64], needle: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn is_valid_log_for_view(log: [LogEntry], op_num: u64, commit_num: u64, max_view: u64) -> bool {
+    if log.len() != op_num { return false }
+    if commit_num > op_num { return false }
+    for i in 0..log.len() {
+        if log[i].op != i + 1 { return false }
+        if log[i].view > max_view { return false }
+    }
+    true
+}
+
+priv fn is_higher_log(a_view: u64, a_op: u64, b_view: u64, b_op: u64) -> bool {
+    a_view > b_view || (a_view == b_view && a_op > b_op)
+}
+
+/// Pure, deterministic Viewstamped Replication (VRR 2012) replica state machine (`needs {}`).
+///
+/// All network I/O is modeled as pure message values (`Envelope`) passed into `step`
+/// and returned as outbound `Vec<Envelope>` batches.
+pub struct Replica {
+    priv config: ClusterConfig
+    priv replica_id: u64
+    priv status: ReplicaStatus
+    priv view: u64
+    priv normal_view: u64
+    priv op_num: u64
+    priv commit_num: u64
+    priv log: Vec<LogEntry>
+    priv prepare_acks: Map<u64, Vec<u64>>
+    priv client_ops: Map<ClientKey, u64>
+    priv svc_voters: Vec<u64>
+    priv dvc_sent_for_view: bool
+    priv dvc_received: Vec<DoViewChangeRecord>
+}
+
+pub fn Replica.new(config: ClusterConfig, replica_id: u64) -> Replica fails { Error } {
+    let checked: ClusterConfig = ClusterConfig.new(config.replica_count)?
+    if replica_id >= checked.replica_count {
+        fail Error.InvalidReplicaId
+    }
+    Replica {
+        config: checked,
+        replica_id,
+        status: ReplicaStatus.Normal,
+        view: 0,
+        normal_view: 0,
+        op_num: 0,
+        commit_num: 0,
+        log: [],
+        prepare_acks: Map.new(),
+        client_ops: Map.new(),
+        svc_voters: [],
+        dvc_sent_for_view: false,
+        dvc_received: [],
+    }
+}
+
+pub fn Replica.config(r: Replica) -> ClusterConfig {
+    r.config
+}
+
+pub fn Replica.replica_id(r: Replica) -> u64 {
+    r.replica_id
+}
+
+pub fn Replica.status(r: Replica) -> ReplicaStatus {
+    r.status
+}
+
+pub fn Replica.view(r: Replica) -> u64 {
+    r.view
+}
+
+pub fn Replica.normal_view(r: Replica) -> u64 {
+    r.normal_view
+}
+
+pub fn Replica.op_num(r: Replica) -> u64 {
+    r.op_num
+}
+
+pub fn Replica.commit_num(r: Replica) -> u64 {
+    r.commit_num
+}
+
+pub fn Replica.is_primary(r: Replica) -> bool {
+    r.config.primary_for_view(r.view) == r.replica_id
+}
+
+/// Returns a slice view of all committed log entries (`1..=commit_num`).
+pub fn Replica.committed_log(r: Replica) -> [LogEntry] {
+    r.log.view_of()[0..r.commit_num]
+}
+
+/// Returns a slice view of the full log (`1..=op_num`, including uncommitted entries).
+pub fn Replica.full_log(r: Replica) -> [LogEntry] {
+    r.log.view_of()[0..r.op_num]
+}
+
+/// Simulates a crash/restart preserving durable state (`view`, `normal_view`, `log`, `commit_num`)
+/// while dropping volatile tracking maps and transitioning to `ReplicaStatus.Recovering`.
+pub fn Replica.crash_to_recovering(mut r: Replica) {
+    r.status = ReplicaStatus.Recovering
+    r.prepare_acks = Map.new()
+    r.svc_voters.clear()
+    r.dvc_sent_for_view = false
+    r.dvc_received.clear()
+}
+
+/// Transitions a `Recovering` replica back into `Normal` status with its durable state intact
+/// (for backups rejoining an unchanged view; primary resets volatile ack tracking).
+pub fn Replica.finish_recovery(mut r: Replica) {
+    if r.status != ReplicaStatus.Recovering { return }
+    r.status = ReplicaStatus.Normal
+    r.prepare_acks = Map.new()
+}
+
+/// Primary-only periodic `Commit` heartbeat enabling lagging backups to detect missing ops and repair via `RequestPrepare`.
+pub fn Replica.heartbeat_commit(r: Replica) -> Vec<Envelope> {
+    if r.status != ReplicaStatus.Normal || !r.is_primary() {
+        return []
+    }
+    let out: Vec<Envelope> = Vec.with_capacity(r.config.replica_count)
+    for peer in 0..r.config.replica_count {
+        if peer != r.replica_id {
+            out.push(Envelope {
+                from: r.replica_id,
+                to: peer,
+                msg: VsrMessage.Commit { view: r.view, commit: r.commit_num },
+            })
+        }
+    }
+    out
+}
+
+/// Primary-only re-broadcast of uncommitted `Prepare` messages so dropped prepares or acks converge cleanly.
+pub fn Replica.retransmit_uncommitted(r: Replica) -> Vec<Envelope> {
+    if r.status != ReplicaStatus.Normal || !r.is_primary() {
+        return []
+    }
+    let out: Vec<Envelope> = []
+    for op in (r.commit_num + 1)..=r.op_num {
+        let entry: LogEntry = r.log[op - 1]
+        for peer in 0..r.config.replica_count {
+            if peer != r.replica_id {
+                out.push(Envelope {
+                    from: r.replica_id,
+                    to: peer,
+                    msg: VsrMessage.Prepare {
+                        view: r.view,
+                        op,
+                        commit: r.commit_num,
+                        entry,
+                    },
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn Replica.rebuild_client_ops(mut r: Replica) {
+    r.client_ops = Map.new()
+    for i in 0..r.log.len() {
+        let e: LogEntry = r.log[i]
+        r.client_ops.insert(ClientKey { client_id: e.client_id, request_num: e.request_num }, e.op)
+    }
+}
+
+priv fn Replica.enter_view_change(mut r: Replica, next_view: u64) -> Vec<Envelope> {
+    r.view = next_view
+    r.status = ReplicaStatus.ViewChange
+    r.prepare_acks = Map.new()
+    r.svc_voters.clear()
+    r.svc_voters.push(r.replica_id)
+    r.dvc_sent_for_view = false
+    r.dvc_received.clear()
+
+    let out: Vec<Envelope> = Vec.with_capacity(r.config.replica_count)
+    for peer in 0..r.config.replica_count {
+        if peer != r.replica_id {
+            out.push(Envelope {
+                from: r.replica_id,
+                to: peer,
+                msg: VsrMessage.StartViewChange {
+                    view: next_view,
+                    replica_id: r.replica_id,
+                },
+            })
+        }
+    }
+    out
+}
+
+priv fn Replica.record_self_dvc(mut r: Replica) {
+    for i in 0..r.dvc_received.len() {
+        if r.dvc_received[i].replica_id == r.replica_id {
+            return
+        }
+    }
+    r.dvc_received.push(DoViewChangeRecord {
+        replica_id: r.replica_id,
+        old_normal_view: r.normal_view,
+        op_num: r.op_num,
+        commit_num: r.commit_num,
+        log: r.log.clone(),
+    })
+}
+
+priv fn Replica.try_complete_view_change(mut r: Replica, mut out: Vec<Envelope>) {
+    if r.dvc_received.len() < r.config.quorum() {
+        return
+    }
+    let best_idx: u64 = 0
+    let max_commit: u64 = r.dvc_received[0].commit_num
+    for i in 1..r.dvc_received.len() {
+        max_commit = std.num.max(max_commit, r.dvc_received[i].commit_num)
+        if is_higher_log(
+            r.dvc_received[i].old_normal_view,
+            r.dvc_received[i].op_num,
+            r.dvc_received[best_idx].old_normal_view,
+            r.dvc_received[best_idx].op_num,
+        ) {
+            best_idx = i
+        }
+    }
+
+    let best_op: u64 = r.dvc_received[best_idx].op_num
+    let new_commit: u64 = std.num.min(max_commit, best_op)
+    let chosen_log: Vec<LogEntry> = r.dvc_received[best_idx].log.clone()
+
+    r.log = chosen_log
+    r.op_num = best_op
+    r.commit_num = new_commit
+    r.normal_view = r.view
+    r.status = ReplicaStatus.Normal
+    r.svc_voters.clear()
+    r.dvc_sent_for_view = false
+    r.dvc_received.clear()
+    r.rebuild_client_ops()
+    r.prepare_acks = Map.new()
+
+    for peer in 0..r.config.replica_count {
+        if peer != r.replica_id {
+            out.push(Envelope {
+                from: r.replica_id,
+                to: peer,
+                msg: VsrMessage.StartView {
+                    view: r.view,
+                    op_num: r.op_num,
+                    commit_num: r.commit_num,
+                    log: r.log.clone(),
+                },
+            })
+        }
+    }
+}
+
+priv fn Replica.maybe_emit_dvc(mut r: Replica, mut out: Vec<Envelope>) {
+    if r.status != ReplicaStatus.ViewChange || r.dvc_sent_for_view {
+        return
+    }
+    if r.svc_voters.len() < r.config.quorum() {
+        return
+    }
+    r.dvc_sent_for_view = true
+    let primary: u64 = r.config.primary_for_view(r.view)
+    if primary == r.replica_id {
+        r.record_self_dvc()
+        r.try_complete_view_change(mut out)
+    } else {
+        out.push(Envelope {
+            from: r.replica_id,
+            to: primary,
+            msg: VsrMessage.DoViewChange {
+                view: r.view,
+                old_normal_view: r.normal_view,
+                op_num: r.op_num,
+                commit_num: r.commit_num,
+                replica_id: r.replica_id,
+                log: r.log.clone(),
+            },
+        })
+    }
+}
+
+/// Primary-only client request admission.
+///
+/// Assigns the next monotonic `op`, appends to the primary log, and broadcasts `Prepare`
+/// to all backups. Duplicate `(client_id, request_num)` with matching `payload_hash` is
+/// handled idempotently (re-broadcasting `Prepare` if still uncommitted, or returning empty
+/// if already committed); conflicting `payload_hash` fails with `Error.DuplicateClientConflict`.
+pub fn Replica.client_request(
+    mut r: Replica,
+    client_id: u64,
+    request_num: u64,
+    payload_hash: u64,
+) -> Vec<Envelope> fails { Error } {
+    if r.status != ReplicaStatus.Normal {
+        fail Error.NotNormal
+    }
+    if !r.is_primary() {
+        fail Error.NotPrimary
+    }
+    if client_id == 0 {
+        fail Error.InvalidClientId
+    }
+    if request_num == 0 {
+        fail Error.InvalidRequestNum
+    }
+
+    let key: ClientKey = ClientKey { client_id, request_num }
+    if r.client_ops.lookup(key) is .Some(existing_op) {
+        let existing: LogEntry = r.log[existing_op - 1]
+        if existing.payload_hash != payload_hash {
+            fail Error.DuplicateClientConflict
+        }
+        if existing_op <= r.commit_num {
+            return []
+        }
+        let retry_out: Vec<Envelope> = Vec.with_capacity(r.config.replica_count)
+        for peer in 0..r.config.replica_count {
+            if peer != r.replica_id {
+                retry_out.push(Envelope {
+                    from: r.replica_id,
+                    to: peer,
+                    msg: VsrMessage.Prepare {
+                        view: r.view,
+                        op: existing_op,
+                        commit: r.commit_num,
+                        entry: existing,
+                    },
+                })
+            }
+        }
+        return retry_out
+    }
+
+    let op: u64 = r.op_num + 1
+    let entry: LogEntry = LogEntry {
+        op,
+        view: r.view,
+        client_id,
+        request_num,
+        payload_hash,
+    }
+    r.log.push(entry)
+    r.op_num = op
+    r.client_ops.insert(key, op)
+    r.prepare_acks.insert(op, [r.replica_id])
+
+    let out: Vec<Envelope> = Vec.with_capacity(r.config.replica_count)
+    for peer in 0..r.config.replica_count {
+        if peer != r.replica_id {
+            out.push(Envelope {
+                from: r.replica_id,
+                to: peer,
+                msg: VsrMessage.Prepare {
+                    view: r.view,
+                    op,
+                    commit: r.commit_num,
+                    entry,
+                },
+            })
+        }
+    }
+    out
+}
+
+/// Initiates a view change to `next_view` (`next_view > current view`), transitioning to
+/// `ReplicaStatus.ViewChange` and broadcasting `StartViewChange` to all peers.
+pub fn Replica.start_view_change(mut r: Replica, next_view: u64) -> Vec<Envelope> fails { Error } {
+    if next_view <= r.view {
+        fail Error.InvalidView
+    }
+    r.enter_view_change(next_view)
+}
+
+/// Processes a single incoming VSR `Envelope`, mutating replica state deterministically
+/// and returning any outbound `Envelope` messages to send.
+pub fn Replica.step(mut r: Replica, env: Envelope) -> Vec<Envelope> {
+    if env.to != r.replica_id || env.from >= r.config.replica_count || env.from == r.replica_id {
+        return []
+    }
+    match env.msg {
+        VsrMessage.Prepare { view, op, commit, entry } => {
+            if r.status != ReplicaStatus.Normal || view != r.view || r.is_primary() {
+                return []
+            }
+            if op == 0 || entry.op != op || entry.view > view {
+                return []
+            }
+            if op <= r.commit_num {
+                return []
+            }
+            let primary: u64 = r.config.primary_for_view(r.view)
+            if op <= r.op_num {
+                if r.log[op - 1] != entry {
+                    return []
+                }
+                r.commit_num = std.num.max(r.commit_num, std.num.min(commit, r.op_num))
+                return [Envelope {
+                    from: r.replica_id,
+                    to: primary,
+                    msg: VsrMessage.PrepareOk {
+                        view: r.view,
+                        op,
+                        replica_id: r.replica_id,
+                    },
+                }]
+            }
+            if op == r.op_num + 1 {
+                r.log.push(entry)
+                r.op_num = op
+                r.client_ops.insert(ClientKey { client_id: entry.client_id, request_num: entry.request_num }, op)
+                r.commit_num = std.num.max(r.commit_num, std.num.min(commit, r.op_num))
+                let out: Vec<Envelope> = [Envelope {
+                    from: r.replica_id,
+                    to: primary,
+                    msg: VsrMessage.PrepareOk {
+                        view: r.view,
+                        op,
+                        replica_id: r.replica_id,
+                    },
+                }]
+                if commit > r.op_num {
+                    out.push(Envelope {
+                        from: r.replica_id,
+                        to: env.from,
+                        msg: VsrMessage.RequestPrepare {
+                            view: r.view,
+                            op: r.op_num + 1,
+                        },
+                    })
+                }
+                return out
+            }
+            // Gap detected (`op > r.op_num + 1`): request the next contiguous missing op.
+            [Envelope {
+                from: r.replica_id,
+                to: env.from,
+                msg: VsrMessage.RequestPrepare {
+                    view: r.view,
+                    op: r.op_num + 1,
+                },
+            }]
+        }
+
+        VsrMessage.PrepareOk { view, op, replica_id } => {
+            if r.status != ReplicaStatus.Normal || !r.is_primary() || view != r.view {
+                return []
+            }
+            if replica_id != env.from || op == 0 || op > r.op_num {
+                return []
+            }
+            for k in (r.commit_num + 1)..=op {
+                let acks: Vec<u64> = match r.prepare_acks.lookup(k) {
+                    .Some(existing) => existing,
+                    .None => [r.replica_id],
+                }
+                if !vec_contains_u64(acks, replica_id) {
+                    acks.push(replica_id)
+                }
+                r.prepare_acks.insert(k, acks)
+            }
+
+            let old_commit: u64 = r.commit_num
+            while r.commit_num < r.op_num {
+                let next_op: u64 = r.commit_num + 1
+                let ack_count: u64 = match r.prepare_acks.lookup(next_op) {
+                    .Some(existing) => existing.len(),
+                    .None => 1,
+                }
+                if ack_count >= r.config.quorum() {
+                    r.commit_num = next_op
+                } else {
+                    break
+                }
+            }
+
+            if r.commit_num > old_commit {
+                let out: Vec<Envelope> = Vec.with_capacity(r.config.replica_count)
+                for peer in 0..r.config.replica_count {
+                    if peer != r.replica_id {
+                        out.push(Envelope {
+                            from: r.replica_id,
+                            to: peer,
+                            msg: VsrMessage.Commit {
+                                view: r.view,
+                                commit: r.commit_num,
+                            },
+                        })
+                    }
+                }
+                return out
+            }
+            []
+        }
+
+        VsrMessage.Commit { view, commit } => {
+            if r.status != ReplicaStatus.Normal || view != r.view || r.is_primary() {
+                return []
+            }
+            r.commit_num = std.num.max(r.commit_num, std.num.min(commit, r.op_num))
+            if commit > r.op_num {
+                return [Envelope {
+                    from: r.replica_id,
+                    to: env.from,
+                    msg: VsrMessage.RequestPrepare {
+                        view: r.view,
+                        op: r.op_num + 1,
+                    },
+                }]
+            }
+            []
+        }
+
+        VsrMessage.RequestPrepare { view, op } => {
+            if r.status != ReplicaStatus.Normal || view != r.view {
+                return []
+            }
+            if op == 0 || op > r.op_num {
+                return []
+            }
+            [Envelope {
+                from: r.replica_id,
+                to: env.from,
+                msg: VsrMessage.Prepare {
+                    view: r.view,
+                    op,
+                    commit: r.commit_num,
+                    entry: r.log[op - 1],
+                },
+            }]
+        }
+
+        VsrMessage.StartViewChange { view, replica_id } => {
+            if replica_id != env.from || view < r.view {
+                return []
+            }
+            let out: Vec<Envelope> = []
+            if view > r.view {
+                let svc_msgs: Vec<Envelope> = r.enter_view_change(view)
+                for m in move svc_msgs {
+                    out.push(move m)
+                }
+            } else if r.status != ReplicaStatus.ViewChange {
+                return []
+            }
+            if !vec_contains_u64(r.svc_voters, replica_id) {
+                r.svc_voters.push(replica_id)
+            }
+            r.maybe_emit_dvc(mut out)
+            out
+        }
+
+        VsrMessage.DoViewChange { view, old_normal_view, op_num, commit_num, replica_id, log } => {
+            if replica_id != env.from || view < r.view {
+                return []
+            }
+            if r.config.primary_for_view(view) != r.replica_id {
+                return []
+            }
+            if old_normal_view >= view {
+                return []
+            }
+            if !is_valid_log_for_view(log, op_num, commit_num, old_normal_view) {
+                return []
+            }
+            let out: Vec<Envelope> = []
+            if view > r.view {
+                let svc_msgs: Vec<Envelope> = r.enter_view_change(view)
+                for m in move svc_msgs {
+                    out.push(move m)
+                }
+            } else if r.status != ReplicaStatus.ViewChange {
+                return []
+            }
+            r.record_self_dvc()
+            for i in 0..r.dvc_received.len() {
+                if r.dvc_received[i].replica_id == replica_id {
+                    return out
+                }
+            }
+            r.dvc_received.push(DoViewChangeRecord {
+                replica_id,
+                old_normal_view,
+                op_num,
+                commit_num,
+                log: log.clone(),
+            })
+            r.try_complete_view_change(mut out)
+            out
+        }
+
+        VsrMessage.StartView { view, op_num, commit_num, log } => {
+            if view < r.view {
+                return []
+            }
+            let primary: u64 = r.config.primary_for_view(view)
+            if env.from != primary {
+                return []
+            }
+            if view == r.view && r.status == ReplicaStatus.Normal {
+                return []
+            }
+            if !is_valid_log_for_view(log, op_num, commit_num, view) {
+                return []
+            }
+
+            r.view = view
+            r.normal_view = view
+            r.status = ReplicaStatus.Normal
+            r.log = log.clone()
+            r.op_num = op_num
+            r.commit_num = commit_num
+            r.prepare_acks = Map.new()
+            r.svc_voters.clear()
+            r.dvc_sent_for_view = false
+            r.dvc_received.clear()
+            r.rebuild_client_ops()
+
+            let out: Vec<Envelope> = []
+            for op in (r.commit_num + 1)..=r.op_num {
+                out.push(Envelope {
+                    from: r.replica_id,
+                    to: primary,
+                    msg: VsrMessage.PrepareOk {
+                        view: r.view,
+                        op,
+                        replica_id: r.replica_id,
+                    },
+                })
+            }
+            out
+        }
+    }
+}
+
+/// Verifies VSR cluster safety invariants across all replicas:
+/// 1. Per-replica log contiguity, monotonic views, and `commit_num <= op_num == log.len()`
+/// 2. **Agreement**: for every pair `(a, b)` and every `op <= min(commit_a, commit_b)`, `log_a[op] == log_b[op]`
+/// 3. **Prefix Consistency & Election Safety**: any two `Normal` replicas in the same view have distinct
+///    primary roles and agree on every entry up to `min(op_a, op_b)`.
+pub fn verify_cluster_safety(replicas: [Replica]) fails { Error } {
+    if replicas.is_empty() {
+        fail Error.SafetyViolation
+    }
+    for i in 0..replicas.len() {
+        let r: Replica = replicas[i]
+        if r.op_num != r.log.len() || r.commit_num > r.op_num || r.normal_view > r.view {
+            fail Error.SafetyViolation
+        }
+        for k in 0..r.log.len() {
+            if r.log[k].op != k + 1 || r.log[k].view > r.view {
+                fail Error.SafetyViolation
+            }
+        }
+    }
+    for a in 0..replicas.len() {
+        for b in (a + 1)..replicas.len() {
+            let shared_commit: u64 = std.num.min(replicas[a].commit_num, replicas[b].commit_num)
+            for idx in 0..shared_commit {
+                if replicas[a].log[idx] != replicas[b].log[idx] {
+                    fail Error.SafetyViolation
+                }
+            }
+            if replicas[a].status == ReplicaStatus.Normal
+                && replicas[b].status == ReplicaStatus.Normal
+                && replicas[a].view == replicas[b].view
+            {
+                if replicas[a].is_primary() && replicas[b].is_primary() {
+                    fail Error.SafetyViolation
+                }
+                let shared_op: u64 = std.num.min(replicas[a].op_num, replicas[b].op_num)
+                for idx in 0..shared_op {
+                    if replicas[a].log[idx] != replicas[b].log[idx] {
+                        fail Error.SafetyViolation
+                    }
+                }
+            }
+        }
+    }
+}

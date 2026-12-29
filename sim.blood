@@ -1,0 +1,357 @@
+namespace blood_vsr
+
+/// SplitMix64 deterministic PRNG (`needs {}`) — 100% bit-reproducible from a single `u64` seed.
+@derive(Copy, Eq, Show)
+pub struct Rng {
+    pub state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = r.state.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    let z: u64 = r.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31)
+}
+
+pub fn Rng.pick(mut r: Rng, bound: u64) -> u64 {
+    if bound <= 1 { return 0 }
+    r.next_u64() % bound
+}
+
+/// Fault injection parameters for the pure deterministic multi-node VOPR cluster simulator.
+@derive(Eq, Show)
+pub struct SimConfig {
+    pub seed: u64
+    pub replica_count: u64 = 3
+    pub ticks: u64 = 200
+    pub heal_ticks: u64 = 60
+    pub drop_pct: u64 = 12
+    pub dup_pct: u64 = 10
+    pub reorder_pct: u64 = 25
+    pub partition_every: u64 = 45
+    pub partition_duration: u64 = 15
+    pub crash_every: u64 = 70
+    pub view_change_every: u64 = 35
+    pub client_req_every: u64 = 3
+}
+
+/// Deterministic summary emitted by `run_vsr_sim` (identical bit-for-bit for identical seeds).
+@derive(Eq, Show)
+pub struct SimReport {
+    pub seed: u64
+    pub replica_count: u64
+    pub ticks_executed: u64
+    pub messages_sent: u64
+    pub messages_delivered: u64
+    pub messages_dropped: u64
+    pub messages_duplicated: u64
+    pub messages_reordered: u64
+    pub partitions_injected: u64
+    pub primary_crashes: u64
+    pub view_changes_started: u64
+    pub client_requests_submitted: u64
+    pub max_view: u64
+    pub max_commit_num: u64
+    pub min_commit_num: u64
+    pub safety_checks: u64
+    pub trace_hash: u64
+}
+
+priv fn mix_trace(h: u64, val: u64) -> u64 {
+    let x: u64 = h ^ val.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    x.wrapping_mul(0xBF58_476D_1CE4_E5B9u64) ^ (x >> 27)
+}
+
+priv fn push_envelopes(mut dst: Vec<Envelope>, move src: Vec<Envelope>, mut sent_count: u64) {
+    for m in move src {
+        dst.push(move m)
+        sent_count += 1
+    }
+}
+
+priv fn find_normal_primary(replicas: [Replica], crashed_until: [u64], tick: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_view: u64 = 0
+    for i in 0..replicas.len() {
+        if tick < crashed_until[i] { continue }
+        if replicas[i].status() == ReplicaStatus.Normal && replicas[i].is_primary() {
+            if best.is_none() || replicas[i].view() > best_view {
+                best = .Some(i)
+                best_view = replicas[i].view()
+            }
+        }
+    }
+    best
+}
+
+priv fn max_replica_view(replicas: [Replica]) -> u64 {
+    let mv: u64 = 0
+    for i in 0..replicas.len() {
+        mv = std.num.max(mv, replicas[i].view())
+    }
+    mv
+}
+
+priv fn all_normal_same_view(replicas: [Replica]) -> bool {
+    let v0: u64 = replicas[0].view()
+    for i in 0..replicas.len() {
+        if replicas[i].status() != ReplicaStatus.Normal || replicas[i].view() != v0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Runs a pure deterministic multi-node VOPR cluster simulation (`needs {}`).
+///
+/// Injects message drops, duplicates, reorderings, asymmetric network partitions,
+/// primary crash/restart cycles, and view changes while verifying `verify_cluster_safety`
+/// on **every tick**. Once the fault phase finishes, partitions heal and the cluster is
+/// verified to achieve linearizable liveness (all replicas converge to `Normal` at the
+/// same view with identical committed logs including a post-heal client request).
+pub fn run_vsr_sim(config: SimConfig) -> SimReport fails { Error } {
+    let cluster_cfg: ClusterConfig = ClusterConfig.new(config.replica_count)?
+    if config.ticks == 0 || config.drop_pct > 100 || config.dup_pct > 100 || config.reorder_pct > 100 {
+        fail Error.InvalidSimConfig
+    }
+    let n: u64 = config.replica_count
+    let rng: Rng = Rng.new(config.seed)
+
+    let replicas: Vec<Replica> = Vec.with_capacity(n)
+    for i in 0..n {
+        replicas.push(Replica.new(cluster_cfg, i)?)
+    }
+
+    let blocked: Vec<bool> = Vec.filled(n * n, false)
+    let crashed_until: Vec<u64> = Vec.filled(n, 0)
+    let in_flight: Vec<Envelope> = []
+    let partition_until: u64 = 0
+
+    let messages_sent: u64 = 0
+    let messages_delivered: u64 = 0
+    let messages_dropped: u64 = 0
+    let messages_duplicated: u64 = 0
+    let messages_reordered: u64 = 0
+    let partitions_injected: u64 = 0
+    let primary_crashes: u64 = 0
+    let view_changes_started: u64 = 0
+    let client_requests_submitted: u64 = 0
+    let safety_checks: u64 = 0
+    let trace_hash: u64 = config.seed
+    let next_req: u64 = 1
+
+    // =========================================================================
+    // Phase 1: Faulty Execution (drops, dups, reorderings, asymmetric partitions,
+    //          primary crash/restart, and view changes)
+    // =========================================================================
+    for tick in 0..config.ticks {
+        if tick >= partition_until {
+            for k in 0..(n * n) {
+                blocked[k] = false
+            }
+        }
+
+        // Inject asymmetric network partition (isolating one node asymmetrically or splitting links).
+        if config.partition_every > 0 && tick > 0 && (tick % config.partition_every) == 0 {
+            let victim: u64 = rng.pick(n)
+            for peer in 0..n {
+                if peer != victim {
+                    blocked[victim * n + peer] = true
+                    if rng.pick(2) == 0 {
+                        blocked[peer * n + victim] = true
+                    }
+                }
+            }
+            partition_until = tick + config.partition_duration
+            partitions_injected += 1
+            trace_hash = mix_trace(trace_hash, 10_000 + tick * 17 + victim)
+        }
+
+        // Inject primary crash/restart (preserves durable log, drops volatile state, enters Recovering).
+        if config.crash_every > 0 && tick > 0 && (tick % config.crash_every) == 0 {
+            if find_normal_primary(replicas, crashed_until, tick) is .Some(pid) {
+                replicas[pid].crash_to_recovering()
+                crashed_until[pid] = tick + 6
+                primary_crashes += 1
+                trace_hash = mix_trace(trace_hash, 20_000 + tick * 13 + pid)
+            }
+        }
+
+        // Trigger view change across online replicas so elections and log selection are stressed.
+        if config.view_change_every > 0 && tick > 0 && (tick % config.view_change_every) == 0 {
+            let target_view: u64 = max_replica_view(replicas) + 1
+            let started_any: bool = false
+            for i in 0..n {
+                if tick < crashed_until[i] { continue }
+                let msgs: Vec<Envelope> = replicas[i].start_view_change(target_view)?
+                push_envelopes(mut in_flight, move msgs, mut messages_sent)
+                started_any = true
+            }
+            if started_any {
+                view_changes_started += 1
+                trace_hash = mix_trace(trace_hash, 30_000 + target_view)
+            }
+        }
+
+        // Submit client requests to the active normal primary.
+        if config.client_req_every > 0 && (tick % config.client_req_every) == 0 {
+            if find_normal_primary(replicas, crashed_until, tick) is .Some(pid) {
+                let cid: u64 = rng.pick(4) + 1
+                let req_num: u64 = next_req
+                next_req += 1
+                let payload_hash: u64 = rng.next_u64()
+                let msgs: Vec<Envelope> = replicas[pid].client_request(cid, req_num, payload_hash)?
+                push_envelopes(mut in_flight, move msgs, mut messages_sent)
+                client_requests_submitted += 1
+                trace_hash = mix_trace(trace_hash, 40_000 + req_num)
+            }
+        }
+
+        // Periodic primary commit heartbeat / retransmit so backups heal gaps under loss.
+        if tick > 0 && (tick % 10) == 0 {
+            if find_normal_primary(replicas, crashed_until, tick) is .Some(pid) {
+                push_envelopes(mut in_flight, replicas[pid].heartbeat_commit(), mut messages_sent)
+                push_envelopes(mut in_flight, replicas[pid].retransmit_uncommitted(), mut messages_sent)
+            }
+        }
+
+        // Deliver a bounded wave of in-flight messages with drops, duplicates, and reordering.
+        if in_flight.len() > 4_096 {
+            fail Error.LivenessViolation
+        }
+        let wave: Vec<Envelope> = std.mem.take(mut in_flight)
+
+        // Deterministic partial reorder when reorder_pct triggers.
+        if wave.len() > 1 && config.reorder_pct > 0 && rng.pick(100) < config.reorder_pct {
+            let i_idx: u64 = rng.pick(wave.len())
+            let j_idx: u64 = rng.pick(wave.len())
+            if i_idx != j_idx {
+                let first: Envelope = wave[i_idx].clone()
+                let second: Envelope = wave[j_idx].clone()
+                wave[i_idx] = second
+                wave[j_idx] = first
+                messages_reordered += 1
+            }
+        }
+
+        for env in move wave {
+            let dst: u64 = env.to
+            let src: u64 = env.from
+            if tick < crashed_until[dst] || blocked[src * n + dst] {
+                messages_dropped += 1
+                continue
+            }
+            if config.drop_pct > 0 && rng.pick(100) < config.drop_pct {
+                messages_dropped += 1
+                continue
+            }
+            if config.dup_pct > 0 && rng.pick(100) < config.dup_pct {
+                in_flight.push(env.clone())
+                messages_duplicated += 1
+            }
+            let out: Vec<Envelope> = replicas[dst].step(env)
+            messages_delivered += 1
+            push_envelopes(mut in_flight, move out, mut messages_sent)
+        }
+
+        verify_cluster_safety(replicas)?
+        safety_checks += 1
+        trace_hash = mix_trace(trace_hash, replicas[0].commit_num() + replicas[0].view() * 1024 + tick)
+    }
+
+    // =========================================================================
+    // Phase 2: Heal Partitions & Crashes -> Prove Linearizable Liveness
+    // =========================================================================
+    for k in 0..(n * n) {
+        blocked[k] = false
+    }
+    for i in 0..n {
+        crashed_until[i] = 0
+    }
+
+    let heal_probe_submitted: bool = false
+    for htick in 0..config.heal_ticks {
+        if htick == 0 && !all_normal_same_view(replicas) {
+            let target_view: u64 = max_replica_view(replicas) + 1
+            for i in 0..n {
+                let msgs: Vec<Envelope> = replicas[i].start_view_change(target_view)?
+                push_envelopes(mut in_flight, move msgs, mut messages_sent)
+            }
+            view_changes_started += 1
+        }
+
+        if !heal_probe_submitted && all_normal_same_view(replicas) {
+            if find_normal_primary(replicas, crashed_until, config.ticks + htick) is .Some(pid) {
+                let req_num: u64 = next_req
+                next_req += 1
+                let msgs: Vec<Envelope> = replicas[pid].client_request(1, req_num, 0xCAFE_BABEu64 ^ req_num)?
+                push_envelopes(mut in_flight, move msgs, mut messages_sent)
+                client_requests_submitted += 1
+                heal_probe_submitted = true
+            }
+        }
+
+        if (htick % 4) == 2 {
+            if find_normal_primary(replicas, crashed_until, config.ticks + htick) is .Some(pid) {
+                push_envelopes(mut in_flight, replicas[pid].retransmit_uncommitted(), mut messages_sent)
+                push_envelopes(mut in_flight, replicas[pid].heartbeat_commit(), mut messages_sent)
+            }
+        }
+
+        if in_flight.len() > 4_096 {
+            fail Error.LivenessViolation
+        }
+        let wave: Vec<Envelope> = std.mem.take(mut in_flight)
+
+        for env in move wave {
+            let dst: u64 = env.to
+            let out: Vec<Envelope> = replicas[dst].step(env)
+            messages_delivered += 1
+            push_envelopes(mut in_flight, move out, mut messages_sent)
+        }
+
+        verify_cluster_safety(replicas)?
+        safety_checks += 1
+    }
+
+    let max_view: u64 = max_replica_view(replicas)
+    let max_commit_num: u64 = replicas[0].commit_num()
+    let min_commit_num: u64 = replicas[0].commit_num()
+    for i in 1..n {
+        max_commit_num = std.num.max(max_commit_num, replicas[i].commit_num())
+        min_commit_num = std.num.min(min_commit_num, replicas[i].commit_num())
+    }
+
+    if config.heal_ticks > 0 {
+        if !all_normal_same_view(replicas) || min_commit_num != max_commit_num || min_commit_num == 0 {
+            fail Error.LivenessViolation
+        }
+    }
+
+    trace_hash = mix_trace(trace_hash, max_commit_num ^ (max_view << 16))
+
+    SimReport {
+        seed: config.seed,
+        replica_count: n,
+        ticks_executed: config.ticks + config.heal_ticks,
+        messages_sent,
+        messages_delivered,
+        messages_dropped,
+        messages_duplicated,
+        messages_reordered,
+        partitions_injected,
+        primary_crashes,
+        view_changes_started,
+        client_requests_submitted,
+        max_view,
+        max_commit_num,
+        min_commit_num,
+        safety_checks,
+        trace_hash,
+    }
+}

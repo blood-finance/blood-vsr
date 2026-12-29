@@ -1,0 +1,72 @@
+namespace blood_vsr
+
+/// Benchmarks a 3-node VSR cluster committing 50 sequential client ops end-to-end.
+pub fn bench_vsr_commit_50_ops(mut b: std.perf.Bencher) -> u64 {
+    let total_committed: u64 = 0
+    while b.step() {
+        let cfg_res: Result<ClusterConfig, Error> = try ClusterConfig.new(3)
+        assert cfg_res is .Ok(_)
+        if cfg_res is .Ok(cfg) {
+            let r0_res: Result<Replica, Error> = try Replica.new(cfg, 0)
+            let r1_res: Result<Replica, Error> = try Replica.new(cfg, 1)
+            let r2_res: Result<Replica, Error> = try Replica.new(cfg, 2)
+            assert r0_res is .Ok(_) && r1_res is .Ok(_) && r2_res is .Ok(_)
+            if r0_res is .Ok(r0) {
+                if r1_res is .Ok(r1) {
+                    if r2_res is .Ok(r2) {
+                        let replicas: Vec<Replica> = [r0, r1, r2]
+                        for req in 1..=50 {
+                            let req_res: Result<Vec<Envelope>, Error> = try replicas[0].client_request(1, req, req * 17)
+                            assert req_res is .Ok(_)
+                            if req_res is .Ok(msgs) {
+                                let queue: Vec<Envelope> = msgs
+                                while !queue.is_empty() {
+                                    let wave: Vec<Envelope> = std.mem.take(mut queue)
+                                    for env in move wave {
+                                        let dst: u64 = env.to
+                                        let out: Vec<Envelope> = replicas[dst].step(env)
+                                        for m in move out {
+                                            queue.push(move m)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert replicas[0].commit_num() == 50
+                        assert replicas[1].commit_num() == 50
+                        assert replicas[2].commit_num() == 50
+                        total_committed += replicas[0].commit_num()
+                    }
+                }
+            }
+        }
+    }
+    total_committed.black_box()
+}
+
+/// Benchmarks a full 200-tick 3-node VOPR simulation with drops, dups, partitions, crashes, and view changes.
+pub fn bench_vsr_sim_200_ticks(mut b: std.perf.Bencher) -> u64 {
+    let total_checks: u64 = 0
+    while b.step() {
+        let res: Result<SimReport, Error> = try run_vsr_sim(SimConfig {
+            seed: 42,
+            replica_count: 3,
+            ticks: 200,
+            heal_ticks: 60,
+            drop_pct: 12,
+            dup_pct: 10,
+            reorder_pct: 25,
+            partition_every: 45,
+            partition_duration: 15,
+            crash_every: 70,
+            view_change_every: 35,
+            client_req_every: 3,
+        })
+        assert res is .Ok(_)
+        if res is .Ok(rep) {
+            assert rep.min_commit_num == rep.max_commit_num && rep.min_commit_num > 0
+            total_checks += rep.safety_checks
+        }
+    }
+    total_checks.black_box()
+}

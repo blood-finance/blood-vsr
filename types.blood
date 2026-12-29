@@ -1,0 +1,113 @@
+namespace blood_vsr
+
+/// Operating mode of a Viewstamped Replication replica.
+@derive(Copy, Eq, Show)
+pub enum ReplicaStatus {
+    Normal
+    ViewChange
+    Recovering
+}
+
+/// A single replicated log entry assigned a monotonic 1-based `op` in a given `view`.
+@derive(Copy, Eq, Show)
+pub struct LogEntry {
+    pub op: u64
+    pub view: u64
+    pub client_id: u64
+    pub request_num: u64
+    pub payload_hash: u64
+}
+
+/// Protocol messages exchanged between VSR replicas.
+@derive(Eq, Show)
+pub enum VsrMessage {
+    Prepare {
+        view: u64
+        op: u64
+        commit: u64
+        entry: LogEntry
+    }
+    PrepareOk {
+        view: u64
+        op: u64
+        replica_id: u64
+    }
+    Commit {
+        view: u64
+        commit: u64
+    }
+    StartViewChange {
+        view: u64
+        replica_id: u64
+    }
+    DoViewChange {
+        view: u64
+        old_normal_view: u64
+        op_num: u64
+        commit_num: u64
+        replica_id: u64
+        log: Vec<LogEntry>
+    }
+    StartView {
+        view: u64
+        op_num: u64
+        commit_num: u64
+        log: Vec<LogEntry>
+    }
+    RequestPrepare {
+        view: u64
+        op: u64
+    }
+}
+
+/// Routed point-to-point message between two replicas (`from -> to`).
+@derive(Eq, Show)
+pub struct Envelope {
+    pub from: u64
+    pub to: u64
+    pub msg: VsrMessage
+}
+
+/// Static cluster membership and quorum geometry (`replica_count = 2f + 1`, odd and `>= 3`).
+@derive(Copy, Eq, Show)
+pub struct ClusterConfig {
+    pub replica_count: u64
+}
+
+pub fn ClusterConfig.new(replica_count: u64) -> ClusterConfig fails { Error } {
+    if replica_count < 3 || (replica_count % 2) == 0 {
+        fail Error.InvalidClusterSize
+    }
+    ClusterConfig { replica_count }
+}
+
+/// Fault tolerance `f` such that `replica_count == 2f + 1`.
+pub fn ClusterConfig.fault_tolerance(c: ClusterConfig) -> u64 {
+    c.replica_count / 2
+}
+
+/// Majority quorum size `f + 1 = replica_count / 2 + 1`.
+pub fn ClusterConfig.quorum(c: ClusterConfig) -> u64 {
+    c.replica_count / 2 + 1
+}
+
+/// Deterministic primary replica ID for a given `view`.
+pub fn ClusterConfig.primary_for_view(c: ClusterConfig, view: u64) -> u64 {
+    view % c.replica_count
+}
+
+/// Recoverable VSR protocol, safety, and simulator errors.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidClusterSize
+    InvalidReplicaId
+    NotPrimary
+    NotNormal
+    InvalidClientId
+    InvalidRequestNum
+    InvalidView
+    DuplicateClientConflict
+    SafetyViolation
+    LivenessViolation
+    InvalidSimConfig
+}

@@ -1,0 +1,982 @@
+namespace blood_vsr
+
+priv fn deliver_all(mut replicas: Vec<Replica>, move initial: Vec<Envelope>) fails { Error } {
+    let queue: Vec<Envelope> = move initial
+    let guard: u64 = 0
+    while !queue.is_empty() {
+        assert guard < 500
+        assert queue.len() < 4_096
+        guard += 1
+        let wave: Vec<Envelope> = std.mem.take(mut queue)
+        for env in move wave {
+            let dst: u64 = env.to
+            let out: Vec<Envelope> = replicas[dst].step(env)
+            for m in move out {
+                queue.push(move m)
+            }
+        }
+        verify_cluster_safety(replicas)?
+    }
+}
+
+priv fn make_cluster(replica_count: u64) -> Vec<Replica> fails { Error } {
+    let cfg: ClusterConfig = ClusterConfig.new(replica_count)?
+    let out: Vec<Replica> = Vec.with_capacity(replica_count)
+    for i in 0..replica_count {
+        out.push(Replica.new(cfg, i)?)
+    }
+    out
+}
+
+// =============================================================================
+// 1. ClusterConfig, Quorum Math, and Replica Construction
+// =============================================================================
+
+test "ClusterConfig validates odd replica counts >= 3 and computes quorum and primary rotation" {
+    assert (try ClusterConfig.new(0)) == .Err(Error.InvalidClusterSize)
+    assert (try ClusterConfig.new(1)) == .Err(Error.InvalidClusterSize)
+    assert (try ClusterConfig.new(2)) == .Err(Error.InvalidClusterSize)
+    assert (try ClusterConfig.new(4)) == .Err(Error.InvalidClusterSize)
+    assert (try ClusterConfig.new(6)) == .Err(Error.InvalidClusterSize)
+
+    let c3: ClusterConfig = ClusterConfig.new(3)?
+    assert c3.replica_count == 3
+    assert c3.fault_tolerance() == 1
+    assert c3.quorum() == 2
+    assert c3.primary_for_view(0) == 0
+    assert c3.primary_for_view(1) == 1
+    assert c3.primary_for_view(2) == 2
+    assert c3.primary_for_view(3) == 0
+    assert c3.primary_for_view(7) == 1
+
+    let c5: ClusterConfig = ClusterConfig.new(5)?
+    assert c5.fault_tolerance() == 2
+    assert c5.quorum() == 3
+    assert c5.primary_for_view(4) == 4
+    assert c5.primary_for_view(5) == 0
+
+    let c7: ClusterConfig = ClusterConfig.new(7)?
+    assert c7.fault_tolerance() == 3
+    assert c7.quorum() == 4
+
+    // Replica.new rejects out-of-range replica_id and unchecked invalid ClusterConfig
+    assert (try Replica.new(c3, 3)) is .Err(Error.InvalidReplicaId)
+    assert (try Replica.new(ClusterConfig { replica_count: 2 }, 0)) is .Err(Error.InvalidClusterSize)
+
+    let r0: Replica = Replica.new(c3, 0)?
+    assert r0.config() == c3
+    assert r0.replica_id() == 0
+    assert r0.status() == ReplicaStatus.Normal
+    assert r0.view() == 0
+    assert r0.normal_view() == 0
+    assert r0.op_num() == 0
+    assert r0.commit_num() == 0
+    assert r0.is_primary()
+    assert r0.committed_log().is_empty()
+    assert r0.full_log().is_empty()
+}
+
+// =============================================================================
+// 2. Normal 3-Node & 5-Node Replication, Quorum Rules, and Client Idempotency
+// =============================================================================
+
+test "3-node normal replication commits monotonically with client idempotency and conflict detection" {
+    let replicas: Vec<Replica> = make_cluster(3)?
+
+    // Reject backup admission and invalid client/request IDs
+    assert (try replicas[1].client_request(1, 1, 100)) == .Err(Error.NotPrimary)
+    assert (try replicas[0].client_request(0, 1, 100)) == .Err(Error.InvalidClientId)
+    assert (try replicas[0].client_request(1, 0, 100)) == .Err(Error.InvalidRequestNum)
+
+    // Admit op 1 on primary 0
+    let p1: Vec<Envelope> = replicas[0].client_request(7, 1, 0xAAAAu64)?
+    assert p1.len() == 2
+    assert replicas[0].op_num() == 1
+    assert replicas[0].commit_num() == 0
+    assert replicas[0].full_log().len() == 1
+    assert replicas[0].committed_log().is_empty()
+
+    // Idempotent retry BEFORE commit re-broadcasts Prepare without duplicating log entry
+    let retry_uncommitted: Vec<Envelope> = replicas[0].client_request(7, 1, 0xAAAAu64)?
+    assert retry_uncommitted.len() == 2
+    assert replicas[0].op_num() == 1
+
+    // Conflicting payload_hash for same (client_id, request_num) fails DuplicateClientConflict
+    assert (try replicas[0].client_request(7, 1, 0xBBBBu64)) == .Err(Error.DuplicateClientConflict)
+
+    // Deliver all messages for op 1 -> quorum reached, all 3 commit op 1
+    deliver_all(mut replicas, move p1)?
+    for i in 0..3 {
+        assert replicas[i].op_num() == 1
+        assert replicas[i].commit_num() == 1
+        let clog: [LogEntry] = replicas[i].committed_log()
+        assert clog.len() == 1
+        assert clog[0] == LogEntry { op: 1, view: 0, client_id: 7, request_num: 1, payload_hash: 0xAAAAu64 }
+    }
+
+    // Idempotent retry AFTER commit returns empty Vec without appending
+    let retry_committed: Vec<Envelope> = replicas[0].client_request(7, 1, 0xAAAAu64)?
+    assert retry_committed.is_empty()
+    assert replicas[0].op_num() == 1
+
+    // Admit ops 2..=5 and commit cleanly
+    for req in 2..=5 {
+        let msgs: Vec<Envelope> = replicas[0].client_request(7, req, 0x1000u64 + req)?
+        deliver_all(mut replicas, move msgs)?
+    }
+    for i in 0..3 {
+        assert replicas[i].commit_num() == 5
+        assert replicas[i].committed_log().len() == 5
+        assert replicas[i].committed_log()[4].payload_hash == 0x1005u64
+    }
+}
+
+test "5-node replication enforces strict distinct quorum = 3 (duplicate acks do not commit)" {
+    let replicas: Vec<Replica> = make_cluster(5)?
+
+    let prepares: Vec<Envelope> = replicas[0].client_request(1, 1, 42)?
+    assert prepares.len() == 4
+
+    // Only backup 1 processes Prepare and replies PrepareOk (total acks = 2 < quorum 3)
+    let ok1: Vec<Envelope> = replicas[1].step(prepares[0])
+    assert ok1.len() == 1
+    let c1: Vec<Envelope> = replicas[0].step(ok1[0])
+    assert c1.is_empty()
+    assert replicas[0].commit_num() == 0
+
+    // Duplicate PrepareOk from backup 1 MUST NOT double-count toward quorum!
+    let c1_dup: Vec<Envelope> = replicas[0].step(ok1[0])
+    assert c1_dup.is_empty()
+    assert replicas[0].commit_num() == 0
+
+    // Second distinct backup (backup 2) replies PrepareOk -> acks = 3 == quorum -> Commit broadcast!
+    let ok2: Vec<Envelope> = replicas[2].step(prepares[1])
+    assert ok2.len() == 1
+    let commits: Vec<Envelope> = replicas[0].step(ok2[0])
+    assert commits.len() == 4
+    assert replicas[0].commit_num() == 1
+
+    // Deliver remaining prepares and commits -> all 5 nodes converge
+    let rest: Vec<Envelope> = [prepares[2].clone(), prepares[3].clone()]
+    for m in move commits { rest.push(move m) }
+    deliver_all(mut replicas, move rest)?
+    for i in 0..5 {
+        assert replicas[i].commit_num() == 1
+        assert replicas[i].committed_log()[0].payload_hash == 42
+    }
+}
+
+// =============================================================================
+// 3. Stale Views, Forged Envelopes, Duplicate Prepares, and Gap Repair
+// =============================================================================
+
+test "step rejects stale views, invalid routing, forged senders, and stale/malformed Prepare and PrepareOk" {
+    let replicas: Vec<Replica> = make_cluster(3)?
+
+    let entry1: LogEntry = LogEntry { op: 1, view: 0, client_id: 1, request_num: 1, payload_hash: 11 }
+    // Wrong destination, self-send, and exact-boundary out-of-range sender (`from == replica_count`)
+    assert replicas[1].step(Envelope {
+        from: 0,
+        to: 2,
+        msg: VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: entry1 },
+    }).is_empty()
+    assert replicas[1].step(Envelope {
+        from: 1,
+        to: 1,
+        msg: VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: entry1 },
+    }).is_empty()
+    assert replicas[1].step(Envelope {
+        from: 3,
+        to: 1,
+        msg: VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: entry1 },
+    }).is_empty()
+
+    // Primary ignores Prepare and Commit
+    assert replicas[0].step(Envelope {
+        from: 1,
+        to: 0,
+        msg: VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: entry1 },
+    }).is_empty()
+    assert replicas[0].step(Envelope {
+        from: 1,
+        to: 0,
+        msg: VsrMessage.Commit { view: 0, commit: 1 },
+    }).is_empty()
+
+    // Backup ignores Prepare with op == 0, mismatched entry.op, entry.view > view, or wrong view
+    assert replicas[1].step(Envelope {
+        from: 0,
+        to: 1,
+        msg: VsrMessage.Prepare { view: 0, op: 0, commit: 0, entry: LogEntry { op: 0, ..entry1 } },
+    }).is_empty()
+    assert replicas[1].step(Envelope {
+        from: 0,
+        to: 1,
+        msg: VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: LogEntry { op: 2, ..entry1 } },
+    }).is_empty()
+    assert replicas[1].step(Envelope {
+        from: 0,
+        to: 1,
+        msg: VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: LogEntry { view: 1, ..entry1 } },
+    }).is_empty()
+    assert replicas[1].step(Envelope {
+        from: 0,
+        to: 1,
+        msg: VsrMessage.Prepare { view: 1, op: 1, commit: 0, entry: LogEntry { view: 1, ..entry1 } },
+    }).is_empty()
+
+    // Backup ignores PrepareOk; primary ignores forged replica_id / wrong view / op==0 / op>op_num
+    assert replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.PrepareOk { view: 0, op: 1, replica_id: 2 },
+    }).is_empty()
+    let p1: Vec<Envelope> = replicas[0].client_request(1, 1, 11)?
+    assert replicas[0].step(Envelope {
+        from: 1,
+        to: 0,
+        msg: VsrMessage.PrepareOk { view: 0, op: 1, replica_id: 2 },
+    }).is_empty()
+    assert replicas[0].step(Envelope {
+        from: 1,
+        to: 0,
+        msg: VsrMessage.PrepareOk { view: 1, op: 1, replica_id: 1 },
+    }).is_empty()
+    assert replicas[0].step(Envelope {
+        from: 1,
+        to: 0,
+        msg: VsrMessage.PrepareOk { view: 0, op: 0, replica_id: 1 },
+    }).is_empty()
+    assert replicas[0].step(Envelope {
+        from: 1,
+        to: 0,
+        msg: VsrMessage.PrepareOk { view: 0, op: 2, replica_id: 1 },
+    }).is_empty()
+
+    // Backup accepts op 1; conflicting duplicate uncommitted Prepare is ignored; matching re-acks and advances commit
+    let ok1: Vec<Envelope> = replicas[1].step(p1[0])
+    assert ok1.len() == 1
+    assert replicas[1].step(Envelope {
+        from: 0,
+        to: 1,
+        msg: VsrMessage.Prepare { view: 0, op: 1, commit: 0, entry: LogEntry { payload_hash: 999, ..entry1 } },
+    }).is_empty()
+    let reack: Vec<Envelope> = replicas[1].step(Envelope {
+        from: 0,
+        to: 1,
+        msg: VsrMessage.Prepare { view: 0, op: 1, commit: 1, entry: entry1 },
+    })
+    assert reack.len() == 1
+    assert replicas[1].commit_num() == 1
+    // Prepare with exact `commit == op == r.op_num` on replica 2 emits ONLY `[PrepareOk]` (no spurious RequestPrepare!)
+    let eq_prep: Vec<Envelope> = replicas[2].step(Envelope {
+        from: 0,
+        to: 2,
+        msg: VsrMessage.Prepare { view: 0, op: 1, commit: 1, entry: entry1 },
+    })
+    assert eq_prep.len() == 1
+    assert eq_prep[0].msg == VsrMessage.PrepareOk { view: 0, op: 1, replica_id: 2 }
+    // Once committed, stale Prepare for op 1 is strictly ignored
+    assert replicas[1].step(p1[0]).is_empty()
+    // Commit with exact `commit == r.op_num` returns empty (no spurious RequestPrepare)
+    assert replicas[1].step(Envelope { from: 0, to: 1, msg: VsrMessage.Commit { view: 0, commit: 1 } }).is_empty()
+    // Stale Commit with lower commit_num does not regress commit_num
+    assert replicas[1].step(Envelope { from: 0, to: 1, msg: VsrMessage.Commit { view: 0, commit: 0 } }).is_empty()
+    assert replicas[1].commit_num() == 1
+    // Wrong-view Commit ignored
+    assert replicas[1].step(Envelope { from: 0, to: 1, msg: VsrMessage.Commit { view: 1, commit: 5 } }).is_empty()
+
+    // RequestPrepare guards: op==0, op>op_num, wrong view ignored
+    assert replicas[0].step(Envelope { from: 1, to: 0, msg: VsrMessage.RequestPrepare { view: 0, op: 0 } }).is_empty()
+    assert replicas[0].step(Envelope { from: 1, to: 0, msg: VsrMessage.RequestPrepare { view: 0, op: 2 } }).is_empty()
+    assert replicas[0].step(Envelope { from: 1, to: 0, msg: VsrMessage.RequestPrepare { view: 1, op: 1 } }).is_empty()
+
+    // Normal replica at view 0 ignores StartViewChange for view 0 even from multiple peers
+    assert replicas[0].step(Envelope { from: 1, to: 0, msg: VsrMessage.StartViewChange { view: 0, replica_id: 1 } }).is_empty()
+    assert replicas[0].step(Envelope { from: 2, to: 0, msg: VsrMessage.StartViewChange { view: 0, replica_id: 2 } }).is_empty()
+    assert replicas[0].status() == ReplicaStatus.Normal
+
+    // Primary in ViewChange (even with uncommitted op_num == 1!) ignores PrepareOk for its own view
+    let r1_vc_test: Vec<Replica> = make_cluster(3)?
+    let p_vc: Vec<Envelope> = r1_vc_test[0].client_request(1, 1, 55)?
+    let _ = r1_vc_test[1].step(p_vc[0])
+    assert r1_vc_test[1].op_num() == 1 && r1_vc_test[1].commit_num() == 0
+    let _ = r1_vc_test[1].start_view_change(1)?
+    assert r1_vc_test[1].is_primary() && r1_vc_test[1].status() == ReplicaStatus.ViewChange
+    assert r1_vc_test[1].step(Envelope { from: 0, to: 1, msg: VsrMessage.PrepareOk { view: 1, op: 1, replica_id: 0 } }).is_empty()
+    assert r1_vc_test[1].commit_num() == 0
+}
+
+test "gap repair via RequestPrepare heals dropped Prepares and Commit catch-up from primary or peer" {
+    let replicas: Vec<Replica> = make_cluster(3)?
+
+    // Commit ops 1, 2, 3 on replicas 0 and 1 ONLY (replica 2 misses all of them)
+    let p1: Vec<Envelope> = replicas[0].client_request(1, 1, 101)?
+    let p2: Vec<Envelope> = replicas[0].client_request(1, 2, 102)?
+    let p3: Vec<Envelope> = replicas[0].client_request(1, 3, 103)?
+
+    // Deliver p1, p2, p3 ONLY to replica 1 and return PrepareOk(3) cumulatively to replica 0!
+    let _ = replicas[1].step(p1[0])
+    let _ = replicas[1].step(p2[0])
+    let ok3: Vec<Envelope> = replicas[1].step(p3[0])
+    // Cumulative PrepareOk(3) commits ops 1, 2, and 3 on primary 0 in one shot!
+    let commits: Vec<Envelope> = replicas[0].step(ok3[0])
+    assert replicas[0].commit_num() == 3
+    let _ = replicas[1].step(commits[0])
+    assert replicas[1].commit_num() == 3
+    assert replicas[2].op_num() == 0
+
+    // Now deliver ONLY p3 (op 3) to replica 2 -> gap detected -> emits RequestPrepare(op=1)
+    let req1: Vec<Envelope> = replicas[2].step(p3[1])
+    assert req1.len() == 1
+    assert req1[0].msg == VsrMessage.RequestPrepare { view: 0, op: 1 }
+
+    // Peer backup (replica 1!) can also answer RequestPrepare(op=1)
+    let peer_req: Envelope = Envelope { from: 2, to: 1, msg: VsrMessage.RequestPrepare { view: 0, op: 1 } }
+    let peer_reply: Vec<Envelope> = replicas[1].step(peer_req)
+    assert peer_reply.len() == 1
+    // Delivering peer_reply chains RequestPrepare(2) -> RequestPrepare(3) automatically until caught up!
+    deliver_all(mut replicas, move peer_reply)?
+    assert replicas[2].op_num() == 3
+    assert replicas[2].commit_num() == 3
+    assert replicas[2].committed_log() == replicas[0].committed_log()
+
+    // Also test Commit-triggered catch-up on a lagging backup
+    let p4: Vec<Envelope> = replicas[0].client_request(1, 4, 104)?
+    let ok4: Vec<Envelope> = replicas[1].step(p4[0])
+    let c4: Vec<Envelope> = replicas[0].step(ok4[0])
+    assert replicas[0].commit_num() == 4
+    // Replica 2 receives Commit(4) while at op_num=3 -> emits RequestPrepare(4) -> heals!
+    let catchup: Vec<Envelope> = replicas[2].step(c4[1])
+    assert catchup.len() == 1
+    assert catchup[0].msg == VsrMessage.RequestPrepare { view: 0, op: 4 }
+    deliver_all(mut replicas, move catchup)?
+    assert replicas[2].commit_num() == 4
+    assert replicas[2].committed_log()[3].payload_hash == 104
+}
+
+// =============================================================================
+// 4. View Change Protocol: Highest (old_normal_view, op_num) & Safety
+// =============================================================================
+
+test "view change selects highest (old_normal_view, op_num), preserves committed ops, and commits carried-over ops" {
+    let replicas: Vec<Replica> = make_cluster(3)?
+
+    // Commit op 1 on replicas 0 & 1 (replica 2 lags behind at op 0)
+    let p1: Vec<Envelope> = replicas[0].client_request(1, 1, 111)?
+    let ok1: Vec<Envelope> = replicas[1].step(p1[0])
+    let c1: Vec<Envelope> = replicas[0].step(ok1[0])
+    let _ = replicas[1].step(c1[0])
+    assert replicas[0].commit_num() == 1
+    assert replicas[1].commit_num() == 1
+    assert replicas[2].op_num() == 0
+
+    // Primary 0 also prepares uncommitted op 2 locally (sent to nobody yet -> op_num = 2, commit = 1)
+    let _ = replicas[0].client_request(1, 2, 222)?
+    assert replicas[0].op_num() == 2 && replicas[0].commit_num() == 1
+
+    // start_view_change rejects non-advancing views
+    assert (try replicas[1].start_view_change(0)) == .Err(Error.InvalidView)
+
+    // Replica 1 and Replica 0 start view change to view 1 (new primary = 1).
+    // Replica 0 has (old_normal_view=0, op_num=2), Replica 1 has (0, 1), Replica 2 has (0, 0).
+    // New primary 1 MUST pick Replica 0's log (op_num=2, payload 111 & 222), keep commit_num=1,
+    // broadcast StartView, and then commit op 2 once a backup sends PrepareOk(view=1, op=2)!
+    let vc: Vec<Envelope> = replicas[1].start_view_change(1)?
+    assert (try replicas[1].client_request(1, 3, 333)) == .Err(Error.NotNormal)
+    deliver_all(mut replicas, move vc)?
+
+    for i in 0..3 {
+        assert replicas[i].status() == ReplicaStatus.Normal
+        assert replicas[i].view() == 1
+        assert replicas[i].normal_view() == 1
+        assert replicas[i].op_num() == 2
+        assert replicas[i].commit_num() == 2
+        assert replicas[i].committed_log()[0].payload_hash == 111
+        assert replicas[i].committed_log()[1].payload_hash == 222
+    }
+    assert replicas[1].is_primary()
+    // Client idempotency table was rebuilt after StartView on the new primary!
+    assert (try replicas[1].client_request(1, 2, 999)) == .Err(Error.DuplicateClientConflict)
+    assert replicas[1].client_request(1, 2, 222)?.is_empty()
+}
+
+test "view change prefers strictly higher old_normal_view over longer stale-view log" {
+    let replicas: Vec<Replica> = make_cluster(3)?
+
+    // View 0: replica 0 prepares 3 uncommitted ops locally (old_normal_view=0, op_num=3, commit=0).
+    let _ = replicas[0].client_request(1, 1, 10)?
+    let _ = replicas[0].client_request(1, 2, 20)?
+    let _ = replicas[0].client_request(1, 3, 30)?
+    assert replicas[0].op_num() == 3 && replicas[0].commit_num() == 0
+
+    // Replicas 1 and 2 (partitioned from replica 0) move to view 1 and commit op 1 = 999!
+    let svc1: Vec<Envelope> = replicas[1].start_view_change(1)?
+    let svc2: Vec<Envelope> = replicas[2].start_view_change(1)?
+    let q_v1: Vec<Envelope> = []
+    for m in move svc1 { if m.to != 0 { q_v1.push(move m) } }
+    for m in move svc2 { if m.to != 0 { q_v1.push(move m) } }
+    while !q_v1.is_empty() {
+        let wave: Vec<Envelope> = std.mem.take(mut q_v1)
+        for env in move wave {
+            if env.to == 0 { continue }
+            let out: Vec<Envelope> = replicas[env.to].step(env)
+            for m in move out { if m.to != 0 { q_v1.push(move m) } }
+        }
+    }
+    assert replicas[1].status() == ReplicaStatus.Normal && replicas[1].view() == 1
+    assert replicas[2].status() == ReplicaStatus.Normal && replicas[2].view() == 1
+
+    // Primary 1 commits op 1 with payload 999 in view 1 (normal_view=1, op_num=1, commit=1)
+    let pv1: Vec<Envelope> = replicas[1].client_request(2, 1, 999)?
+    let ok_v1: Vec<Envelope> = replicas[2].step(pv1[1])
+    let c_v1: Vec<Envelope> = replicas[1].step(ok_v1[0])
+    let _ = replicas[2].step(c_v1[1])
+    assert replicas[1].commit_num() == 1 && replicas[2].commit_num() == 1
+
+    // Now partition heals and view changes to view 2 (primary = 2)!
+    // Replica 0 offers (old_normal_view=0, op_num=3) while Replicas 1 & 2 offer (old_normal_view=1, op_num=1).
+    // Replica 2 MUST choose (old_normal_view=1, op_num=1) — preserving committed payload 999!
+    let vc2: Vec<Envelope> = replicas[0].start_view_change(2)?
+    deliver_all(mut replicas, move vc2)?
+
+    for i in 0..3 {
+        assert replicas[i].status() == ReplicaStatus.Normal
+        assert replicas[i].view() == 2
+        assert replicas[i].normal_view() == 2
+        assert replicas[i].op_num() == 1
+        assert replicas[i].commit_num() == 1
+        assert replicas[i].committed_log()[0].payload_hash == 999
+    }
+}
+
+test "5-node view change enforces distinct StartViewChange/DoViewChange quorums and rejects malformed view messages" {
+    let replicas: Vec<Replica> = make_cluster(5)?
+
+    // Replica 2 starts view change to view 1 (primary = 1). Needs 3 total SVC voters (self + 2 peers).
+    let _ = replicas[2].start_view_change(1)?
+    // 1st peer SVC (from 3): total 2 < 3 -> no DoViewChange yet
+    let s1: Vec<Envelope> = replicas[2].step(Envelope {
+        from: 3,
+        to: 2,
+        msg: VsrMessage.StartViewChange { view: 1, replica_id: 3 },
+    })
+    assert s1.is_empty()
+    // Duplicate SVC from 3 MUST NOT trigger DoViewChange!
+    let s1_dup: Vec<Envelope> = replicas[2].step(Envelope {
+        from: 3,
+        to: 2,
+        msg: VsrMessage.StartViewChange { view: 1, replica_id: 3 },
+    })
+    assert s1_dup.is_empty()
+    // Forged replica_id ignored
+    assert replicas[2].step(Envelope {
+        from: 4,
+        to: 2,
+        msg: VsrMessage.StartViewChange { view: 1, replica_id: 3 },
+    }).is_empty()
+    // Stale view SVC ignored
+    assert replicas[2].step(Envelope {
+        from: 4,
+        to: 2,
+        msg: VsrMessage.StartViewChange { view: 0, replica_id: 4 },
+    }).is_empty()
+
+    // 2nd distinct peer SVC (from 4): total 3 == quorum -> emits single DoViewChange to primary 1
+    let dvc_out: Vec<Envelope> = replicas[2].step(Envelope {
+        from: 4,
+        to: 2,
+        msg: VsrMessage.StartViewChange { view: 1, replica_id: 4 },
+    })
+    assert dvc_out.len() == 1
+    assert dvc_out[0].to == 1
+
+    // 3rd peer SVC (from 0) MUST NOT emit a duplicate DoViewChange
+    assert replicas[2].step(Envelope {
+        from: 0,
+        to: 2,
+        msg: VsrMessage.StartViewChange { view: 1, replica_id: 0 },
+    }).is_empty()
+
+    // Primary 1 (still in Normal view 0!) rejects malformed DoViewChange messages first:
+    // - forged replica_id != env.from
+    assert replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 0, commit_num: 0, replica_id: 3, log: [] },
+    }).is_empty()
+    // - wrong primary target (sent to replica 0)
+    assert replicas[0].step(Envelope {
+        from: 2,
+        to: 0,
+        msg: VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 0, commit_num: 0, replica_id: 2, log: [] },
+    }).is_empty()
+    // - old_normal_view >= view
+    assert replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.DoViewChange { view: 1, old_normal_view: 1, op_num: 0, commit_num: 0, replica_id: 2, log: [] },
+    }).is_empty()
+    // - log.len() != op_num
+    assert replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 1, commit_num: 0, replica_id: 2, log: [] },
+    }).is_empty()
+    // - commit_num > op_num
+    assert replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 0, commit_num: 1, replica_id: 2, log: [] },
+    }).is_empty()
+    // - non-contiguous entry.op or entry.view > old_normal_view
+    let bad_entry: LogEntry = LogEntry { op: 2, view: 0, client_id: 1, request_num: 1, payload_hash: 1 }
+    assert replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 1, commit_num: 0, replica_id: 2, log: [bad_entry] },
+    }).is_empty()
+    let bad_view_entry: LogEntry = LogEntry { op: 1, view: 1, client_id: 1, request_num: 1, payload_hash: 1 }
+    assert replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 1, commit_num: 0, replica_id: 2, log: [bad_view_entry] },
+    }).is_empty()
+
+    // Valid DoViewChange from 2 wakes primary 1 into ViewChange(1) (broadcasts 4 SVCs, 2 DVCs incl. self < 3)
+    let wake_out: Vec<Envelope> = replicas[1].step(dvc_out[0])
+    assert wake_out.len() == 4
+    assert replicas[1].status() == ReplicaStatus.ViewChange && replicas[1].view() == 1
+
+    // Duplicate DoViewChange from 2 does NOT complete view change
+    assert replicas[1].step(dvc_out[0]).is_empty()
+    assert replicas[1].status() == ReplicaStatus.ViewChange
+
+    // 2nd distinct DoViewChange (from 3) reaches quorum = 3 -> transitions to Normal(1) & broadcasts 4 StartViews!
+    let sv_out: Vec<Envelope> = replicas[1].step(Envelope {
+        from: 3,
+        to: 1,
+        msg: VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 0, commit_num: 0, replica_id: 3, log: [] },
+    })
+    assert sv_out.len() == 4
+    assert replicas[1].status() == ReplicaStatus.Normal && replicas[1].view() == 1
+
+    // Already Normal at view 1 -> ignores late DoViewChange (even enough for quorum!) and StartViewChange for view 1
+    assert replicas[1].step(Envelope {
+        from: 4,
+        to: 1,
+        msg: VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 0, commit_num: 0, replica_id: 4, log: [] },
+    }).is_empty()
+    assert replicas[1].step(Envelope {
+        from: 0,
+        to: 1,
+        msg: VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 0, commit_num: 0, replica_id: 0, log: [] },
+    }).is_empty()
+    assert replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 0, commit_num: 0, replica_id: 2, log: [] },
+    }).is_empty()
+    // Stale DoViewChange for view 0 on view-1 primary (replica 0 at view 1 after StartView below, test view 1 on view 2 too)
+    assert replicas[1].step(Envelope {
+        from: 4,
+        to: 1,
+        msg: VsrMessage.StartViewChange { view: 1, replica_id: 4 },
+    }).is_empty()
+
+    // StartView validation guards on backup 2: wrong sender, primary-self, stale view, invalid log
+    assert replicas[2].step(Envelope {
+        from: 3,
+        to: 2,
+        msg: VsrMessage.StartView { view: 1, op_num: 0, commit_num: 0, log: [] },
+    }).is_empty()
+    assert replicas[2].status() == ReplicaStatus.ViewChange
+    assert replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.StartView { view: 1, op_num: 0, commit_num: 0, log: [] },
+    }).is_empty()
+    let stale_sv_entry: LogEntry = LogEntry { op: 1, view: 0, client_id: 1, request_num: 1, payload_hash: 5 }
+    assert replicas[2].step(Envelope {
+        from: 0,
+        to: 2,
+        msg: VsrMessage.StartView { view: 0, op_num: 1, commit_num: 0, log: [stale_sv_entry] },
+    }).is_empty()
+    assert replicas[2].view() == 1
+    assert replicas[2].step(Envelope {
+        from: 1,
+        to: 2,
+        msg: VsrMessage.StartView { view: 1, op_num: 1, commit_num: 0, log: [] },
+    }).is_empty()
+
+    // Deliver valid StartViews -> all 5 Normal at view 1; duplicate StartView (even with uncommitted op!) ignored
+    deliver_all(mut replicas, move sv_out)?
+    for i in 0..5 {
+        assert replicas[i].status() == ReplicaStatus.Normal && replicas[i].view() == 1
+    }
+    assert replicas[2].step(Envelope {
+        from: 1,
+        to: 2,
+        msg: VsrMessage.StartView { view: 1, op_num: 1, commit_num: 0, log: [stale_sv_entry] },
+    }).is_empty()
+    assert replicas[2].op_num() == 0
+
+    // Primary self-DVC deduplication: primary 2 reaches SVC quorum for view 2 first (recording self DVC),
+    // then receives ONLY ONE peer DVC -> total 2 < quorum 3 -> must NOT complete early!
+    let _ = replicas[2].start_view_change(2)?
+    assert replicas[2].step(Envelope { from: 0, to: 2, msg: VsrMessage.StartViewChange { view: 2, replica_id: 0 } }).is_empty()
+    assert replicas[2].step(Envelope { from: 1, to: 2, msg: VsrMessage.StartViewChange { view: 2, replica_id: 1 } }).is_empty()
+    // Now self DVC is recorded (1/3). One peer DVC brings it to 2/3 -> still ViewChange!
+    assert replicas[2].step(Envelope {
+        from: 0,
+        to: 2,
+        msg: VsrMessage.DoViewChange { view: 2, old_normal_view: 1, op_num: 0, commit_num: 0, replica_id: 0, log: [] },
+    }).is_empty()
+    assert replicas[2].status() == ReplicaStatus.ViewChange
+    // Stale DoViewChange for view 1 sent to replica 1 after advancing replica 1 to view 2 is ignored
+    let _ = replicas[1].start_view_change(2)?
+    assert replicas[1].step(Envelope {
+        from: 0,
+        to: 1,
+        msg: VsrMessage.DoViewChange { view: 1, old_normal_view: 0, op_num: 0, commit_num: 0, replica_id: 0, log: [] },
+    }).is_empty()
+}
+
+// =============================================================================
+// 5. Crash/Recovery, Heartbeat/Retransmit, and verify_cluster_safety Negatives
+// =============================================================================
+
+test "crash_to_recovering, finish_recovery, heartbeat_commit, and retransmit_uncommitted" {
+    let replicas: Vec<Replica> = make_cluster(3)?
+
+    // Non-primary and empty-uncommitted guards
+    assert replicas[1].heartbeat_commit().is_empty()
+    assert replicas[1].retransmit_uncommitted().is_empty()
+    assert replicas[0].retransmit_uncommitted().is_empty()
+    assert replicas[0].heartbeat_commit().len() == 2
+
+    let _ = replicas[0].client_request(1, 1, 777)?
+    assert replicas[0].retransmit_uncommitted().len() == 2
+
+    // Crash primary 0 -> Recovering
+    replicas[0].crash_to_recovering()
+    assert replicas[0].status() == ReplicaStatus.Recovering
+    assert replicas[0].heartbeat_commit().is_empty()
+    assert replicas[0].retransmit_uncommitted().is_empty()
+    assert (try replicas[0].client_request(1, 2, 888)) == .Err(Error.NotNormal)
+    // Calling finish_recovery on a Normal or ViewChange replica is a no-op
+    replicas[1].finish_recovery()
+    assert replicas[1].status() == ReplicaStatus.Normal
+    let _ = replicas[2].start_view_change(1)?
+    replicas[2].finish_recovery()
+    assert replicas[2].status() == ReplicaStatus.ViewChange
+    // Reset replica 2 back to a clean view-0 backup for the delivery below
+    replicas[2] = Replica.new(replicas[0].config(), 2)?
+
+    // Calling finish_recovery on crashed primary restores Normal and re-initializes prepare_acks
+    replicas[0].finish_recovery()
+    assert replicas[0].status() == ReplicaStatus.Normal
+    let retx: Vec<Envelope> = replicas[0].retransmit_uncommitted()
+    assert retx.len() == 2
+    deliver_all(mut replicas, move retx)?
+    assert replicas[0].commit_num() == 1
+    assert replicas[1].commit_num() == 1
+    assert replicas[2].commit_num() == 1
+}
+
+test "verify_cluster_safety rejects empty clusters, committed divergence, same-view divergence, and dual primaries" {
+    let empty: Vec<Replica> = []
+    assert (try verify_cluster_safety(empty)) == .Err(Error.SafetyViolation)
+
+    // Divergent committed logs from two independent clusters in DIFFERENT views -> Agreement violation
+    let c_a: Vec<Replica> = make_cluster(3)?
+    let c_b: Vec<Replica> = make_cluster(3)?
+    let ma: Vec<Envelope> = c_a[0].client_request(1, 1, 1111)?
+    let mb: Vec<Envelope> = c_b[0].client_request(1, 1, 2222)?
+    deliver_all(mut c_a, move ma)?
+    deliver_all(mut c_b, move mb)?
+    let vc_b: Vec<Envelope> = c_b[1].start_view_change(1)?
+    deliver_all(mut c_b, move vc_b)?
+    assert c_a[0].view() == 0 && c_b[1].view() == 1
+    assert (try verify_cluster_safety([c_a[0].clone(), c_b[1].clone()])) == .Err(Error.SafetyViolation)
+
+    // Corrupted internal replica invariants caught by verify_cluster_safety
+    let ok_r: Replica = c_a[0].clone()
+    let bad_op_len: Replica = Replica { op_num: 9, ..ok_r.clone() }
+    assert (try verify_cluster_safety([bad_op_len])) == .Err(Error.SafetyViolation)
+    let bad_commit: Replica = Replica { commit_num: 2, ..ok_r.clone() }
+    assert (try verify_cluster_safety([bad_commit])) == .Err(Error.SafetyViolation)
+    let bad_nview: Replica = Replica { normal_view: 3, ..ok_r.clone() }
+    assert (try verify_cluster_safety([bad_nview])) == .Err(Error.SafetyViolation)
+    let bad_log_op: Replica = Replica {
+        log: [LogEntry { op: 2, view: 0, client_id: 1, request_num: 1, payload_hash: 1 }],
+        ..ok_r.clone()
+    }
+    assert (try verify_cluster_safety([bad_log_op])) == .Err(Error.SafetyViolation)
+    let bad_log_view: Replica = Replica {
+        log: [LogEntry { op: 1, view: 5, client_id: 1, request_num: 1, payload_hash: 1 }],
+        ..ok_r.clone()
+    }
+    assert (try verify_cluster_safety([bad_log_view])) == .Err(Error.SafetyViolation)
+
+    // Divergent UNCOMMITTED logs in same Normal view -> Prefix Consistency violation
+    let u_a: Vec<Replica> = make_cluster(3)?
+    let u_b: Vec<Replica> = make_cluster(3)?
+    let _ = u_a[0].client_request(1, 1, 3333)?
+    let ub_p: Vec<Envelope> = u_b[0].client_request(1, 1, 4444)?
+    let _ = u_b[1].step(ub_p[0])
+    assert (try verify_cluster_safety([u_a[0].clone(), u_b[1].clone()])) == .Err(Error.SafetyViolation)
+
+    // Two distinct Normal replicas both claiming primary in same view -> Election Safety violation
+    let d_a: Vec<Replica> = make_cluster(3)?
+    let d_b: Vec<Replica> = make_cluster(3)?
+    assert (try verify_cluster_safety([d_a[0].clone(), d_b[0].clone()])) == .Err(Error.SafetyViolation)
+}
+
+// =============================================================================
+// 6. VOPR Deterministic Multi-Node Simulator, Reproducibility, Seeded & Fuzz Tests
+// =============================================================================
+
+test "run_vsr_sim validates config and reproduces bit-identical SimReport on 3-node and 5-node clusters" {
+    assert (try run_vsr_sim(SimConfig { seed: 1, replica_count: 2 })) == .Err(Error.InvalidClusterSize)
+    assert (try run_vsr_sim(SimConfig { seed: 1, ticks: 0 })) == .Err(Error.InvalidSimConfig)
+    assert (try run_vsr_sim(SimConfig { seed: 1, drop_pct: 101 })) == .Err(Error.InvalidSimConfig)
+    assert (try run_vsr_sim(SimConfig { seed: 1, dup_pct: 101 })) == .Err(Error.InvalidSimConfig)
+    assert (try run_vsr_sim(SimConfig { seed: 1, reorder_pct: 101 })) == .Err(Error.InvalidSimConfig)
+
+    // 3-node determinism & full fault coverage
+    let cfg3: SimConfig = SimConfig {
+        seed: 2026,
+        replica_count: 3,
+        ticks: 180,
+        heal_ticks: 60,
+        drop_pct: 15,
+        dup_pct: 15,
+        reorder_pct: 35,
+        partition_every: 40,
+        partition_duration: 12,
+        crash_every: 60,
+        view_change_every: 30,
+        client_req_every: 3,
+    }
+    let r1: SimReport = run_vsr_sim(cfg3)?
+    let r2: SimReport = run_vsr_sim(cfg3)?
+    assert r1 == r2
+    assert r1 == SimReport {
+        seed: 2026,
+        replica_count: 3,
+        ticks_executed: 240,
+        messages_sent: 424,
+        messages_delivered: 375,
+        messages_dropped: 100,
+        messages_duplicated: 51,
+        messages_reordered: 23,
+        partitions_injected: 4,
+        primary_crashes: 2,
+        view_changes_started: 6,
+        client_requests_submitted: 47,
+        max_view: 6,
+        max_commit_num: 39,
+        min_commit_num: 39,
+        safety_checks: 240,
+        trace_hash: 2596800249328257077u64,
+    }
+    assert r1.replica_count == 3
+    assert r1.ticks_executed == 240
+    assert r1.safety_checks == 240
+    assert r1.messages_sent > 0 && r1.messages_delivered > 0
+    assert r1.messages_dropped > 0 && r1.messages_duplicated > 0 && r1.messages_reordered > 0
+    assert r1.partitions_injected > 0 && r1.primary_crashes > 0 && r1.view_changes_started > 0
+    assert r1.client_requests_submitted > 0
+    assert r1.max_view > 0
+    assert r1.min_commit_num == r1.max_commit_num && r1.min_commit_num > 0
+    assert r1.trace_hash != 0
+
+    // 5-node heavy partition + heal liveness
+    let cfg5: SimConfig = SimConfig {
+        seed: 9001,
+        replica_count: 5,
+        ticks: 140,
+        heal_ticks: 70,
+        drop_pct: 12,
+        dup_pct: 10,
+        reorder_pct: 30,
+        partition_every: 35,
+        partition_duration: 12,
+        crash_every: 55,
+        view_change_every: 30,
+        client_req_every: 3,
+    }
+    let r5a: SimReport = run_vsr_sim(cfg5)?
+    let r5b: SimReport = run_vsr_sim(cfg5)?
+    assert r5a == r5b
+    assert r5a.replica_count == 5
+    assert r5a.min_commit_num == r5a.max_commit_num && r5a.min_commit_num > 0
+    assert r5a.safety_checks == 210
+
+    // Boundary percent values (100% drop/dup/reorder are valid, 0% disables faults cleanly)
+    let zero_faults: SimReport = run_vsr_sim(SimConfig {
+        seed: 11,
+        replica_count: 3,
+        ticks: 20,
+        heal_ticks: 10,
+        drop_pct: 0,
+        dup_pct: 0,
+        reorder_pct: 0,
+        partition_every: 0,
+        partition_duration: 0,
+        crash_every: 0,
+        view_change_every: 0,
+        client_req_every: 2,
+    })?
+    assert zero_faults.messages_dropped == 0
+    assert zero_faults.messages_duplicated == 0
+    assert zero_faults.messages_reordered == 0
+    assert zero_faults.partitions_injected == 0
+    assert zero_faults.primary_crashes == 0
+    assert zero_faults.view_changes_started == 0
+    assert zero_faults.client_requests_submitted == 11
+    assert zero_faults.min_commit_num == 11 && zero_faults.max_commit_num == 11
+
+    // 100% drop/dup/reorder accepted (no InvalidSimConfig) when heal_ticks == 0
+    let max_pct: SimReport = run_vsr_sim(SimConfig {
+        seed: 12,
+        replica_count: 3,
+        ticks: 10,
+        heal_ticks: 0,
+        drop_pct: 100,
+        dup_pct: 100,
+        reorder_pct: 100,
+        partition_every: 0,
+        partition_duration: 0,
+        crash_every: 0,
+        view_change_every: 0,
+        client_req_every: 1,
+    })?
+    assert max_pct.messages_delivered == 0 && max_pct.messages_dropped > 0
+    assert max_pct.min_commit_num == 0
+
+    // Insufficient heal ticks fails with LivenessViolation (cannot commit in 1 tick after 100% drop)
+    assert (try run_vsr_sim(SimConfig {
+        seed: 12,
+        replica_count: 3,
+        ticks: 10,
+        heal_ticks: 1,
+        drop_pct: 100,
+        dup_pct: 0,
+        reorder_pct: 0,
+        partition_every: 0,
+        partition_duration: 0,
+        crash_every: 0,
+        view_change_every: 0,
+        client_req_every: 0,
+    })) == .Err(Error.LivenessViolation)
+
+    // heal_ticks: 0 skips post-heal liveness gate while still enforcing safety on every tick
+    let no_heal: SimReport = run_vsr_sim(SimConfig { seed: 7, ticks: 25, heal_ticks: 0 })?
+    assert no_heal.safety_checks == 25
+
+    // Rng.pick edge cases (bound <= 1) and deterministic sequence check
+    let rng: Rng = Rng.new(1)
+    let rng2: Rng = Rng.new(1)
+    assert rng.pick(0) == 0
+    assert rng.pick(1) == 0
+    assert rng.next_u64() == rng2.next_u64()
+}
+
+test "seeded VOPR cluster safety across partitions and view changes" (seed: u64) {
+    let n: u64 = if (seed % 2) == 0 { 3 } else { 5 }
+    let rep: SimReport = run_vsr_sim(SimConfig {
+        seed: seed + 1,
+        replica_count: n,
+        ticks: 120,
+        heal_ticks: 60,
+        drop_pct: 15,
+        dup_pct: 12,
+        reorder_pct: 30,
+        partition_every: 35,
+        partition_duration: 10,
+        crash_every: 50,
+        view_change_every: 28,
+        client_req_every: 3,
+    })?
+    assert rep.safety_checks == 180
+    assert rep.min_commit_num == rep.max_commit_num
+    assert rep.min_commit_num > 0
+}
+
+test "fuzz Replica.step never traps or violates per-replica invariants on arbitrary messages" (seed: u64, mut t: std.Tape) {
+    let cfg: ClusterConfig = ClusterConfig.new(3)?
+    let r: Replica = Replica.new(cfg, t.pick(3))?
+
+    let steps: u64 = t.pick(24) + 1
+    for _ in 0..steps {
+        let from: u64 = t.pick(5)
+        let to: u64 = t.pick(5)
+        let kind: u64 = t.pick(9)
+        if kind == 7 {
+            let _ = try r.client_request(t.pick(4), t.pick(5), t.pick(1000))
+        } else if kind == 8 {
+            let _ = try r.start_view_change(t.pick(6))
+        } else {
+            let view: u64 = t.pick(5)
+            let op: u64 = t.pick(6)
+            let commit: u64 = t.pick(6)
+            let entry: LogEntry = LogEntry {
+                op: t.pick(6),
+                view: t.pick(5),
+                client_id: t.pick(4) + 1,
+                request_num: t.pick(6) + 1,
+                payload_hash: t.pick(1000),
+            }
+            let msg: VsrMessage = match kind {
+                0 => VsrMessage.Prepare { view, op, commit, entry },
+                1 => VsrMessage.PrepareOk { view, op, replica_id: t.pick(5) },
+                2 => VsrMessage.Commit { view, commit },
+                3 => VsrMessage.StartViewChange { view, replica_id: t.pick(5) },
+                4 => {
+                    let log_len: u64 = t.pick(4)
+                    let log: Vec<LogEntry> = []
+                    for i in 0..log_len {
+                        log.push(LogEntry {
+                            op: i + 1,
+                            view: t.pick(3),
+                            client_id: 1,
+                            request_num: i + 1,
+                            payload_hash: t.pick(100),
+                        })
+                    }
+                    VsrMessage.DoViewChange {
+                        view,
+                        old_normal_view: t.pick(5),
+                        op_num: op,
+                        commit_num: commit,
+                        replica_id: t.pick(5),
+                        log,
+                    }
+                }
+                5 => {
+                    let log_len: u64 = t.pick(4)
+                    let log: Vec<LogEntry> = []
+                    for i in 0..log_len {
+                        log.push(LogEntry {
+                            op: i + 1,
+                            view: t.pick(5),
+                            client_id: 1,
+                            request_num: i + 1,
+                            payload_hash: t.pick(100),
+                        })
+                    }
+                    VsrMessage.StartView { view, op_num: op, commit_num: commit, log }
+                }
+                _ => VsrMessage.RequestPrepare { view, op },
+            }
+            let _ = r.step(Envelope { from, to, msg })
+        }
+        assert r.op_num() == r.full_log().len()
+        assert r.commit_num() <= r.op_num()
+        assert r.normal_view() <= r.view()
+        assert r.committed_log().len() == r.commit_num()
+    }
+    assert seed < std.u64.MAX
+}
