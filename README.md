@@ -1,10 +1,49 @@
 # `blood-vsr`
 
+**A pure, deterministic, zero-capability (`caps: []`) Viewstamped Replication (VRR 2012) consensus state machine and multi-node VOPR fault simulator written in [Blood](https://github.com/anomalyco/blood).**
+
 > **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production consensus or real-money workloads yet.
 
-**`blood-vsr`** is a pure, deterministic, zero-capability (`caps: []`) Viewstamped Replication (VRR 2012) consensus state machine and multi-node VOPR fault simulator written in [Blood](https://github.com/anomalyco/blood).
+Every protocol step is modeled as pure message values (`Envelope`) over an in-memory `Replica` state machine with **`caps: []`** in `package.blood` and zero production `needs { ... }` host services — keeping consensus completely isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process`.
 
-Every protocol step is modeled as pure message values (`Envelope`) over an in-memory `Replica` state machine with **`caps: []`** in `package.blood` and zero production `needs { ... }` host services — keeping consensus logic completely isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process` host I/O.
+## Worked Demo: Pure 3-Node Commit + Continuous Safety Verification
+
+Submit one client op to primary `replicas[0]`, pump every `Prepare` -> `PrepareOk` -> `Commit` envelope wave deterministically in memory, and verify **Agreement**, **Prefix Consistency**, and **Election Safety** after every wave:
+
+```blood
+namespace demo
+
+pub fn run_3_node_commit() -> u64 fails { blood_vsr.Error } {
+    let config: blood_vsr.ClusterConfig = blood_vsr.ClusterConfig.new(3)?
+    let replicas: Vec<blood_vsr.Replica> = [
+        blood_vsr.Replica.new(config, 0)?,
+        blood_vsr.Replica.new(config, 1)?,
+        blood_vsr.Replica.new(config, 2)?,
+    ]
+
+    let queue: Vec<blood_vsr.Envelope> = replicas[0].client_request(1, 1, 0xDEAD_BEEFu64)?
+    while !queue.is_empty() {
+        let wave: Vec<blood_vsr.Envelope> = std.mem.take(mut queue)
+        for env in move wave {
+            let dst: u64 = env.to
+            let out: Vec<blood_vsr.Envelope> = replicas[dst].step(env)
+            for msg in move out {
+                queue.push(move msg)
+            }
+        }
+        blood_vsr.verify_cluster_safety(replicas)?
+    }
+    replicas[2].commit_num() // 1 — committed across all 3 replicas
+}
+```
+
+## Install
+
+```sh
+blood pkg add github:blood-finance/blood-vsr@v0.1.0 --name blood_vsr
+```
+
+> Star `blood-vsr` if you want a pure zero-I/O Viewstamped Replication state machine and 3/5-node VOPR simulator in Blood.
 
 ## Verification & Performance Scorecard
 
@@ -40,41 +79,6 @@ With `caps: []` and zero `needs { ... }` clauses across `types.blood`, `replica.
   - Crash/recovery lifecycle (`crash_to_recovering`, `finish_recovery` restoring `Normal` only when `normal_view == view` and `ViewChange` otherwise), periodic `heartbeat_commit`, and `retransmit_uncommitted`.
   - Zero-copy `committed_log() -> [LogEntry]` slice view and `verify_cluster_safety(replicas)` proving **Agreement**, **Prefix Consistency**, and **Election Safety**.
 - **Deterministic multi-node VOPR simulator (`sim.blood`):** SplitMix64 `Rng`, `SimConfig`, `SimReport`, and `run_vsr_sim(config)` driving 3-node or 5-node clusters through message drops, duplicates, reorderings, asymmetric network partitions, primary and backup crash/`finish_recovery` cycles, and view changes — checking `verify_cluster_safety` on **every tick** and verifying that the specific post-heal probe op commits on every replica once partitions heal.
-
-## Install
-
-```sh
-blood pkg add github:blood-finance/blood-vsr@v0.1.0 --name blood_vsr
-```
-
-## Quick Example
-
-```blood
-namespace demo
-
-pub fn run_3_node_commit() -> u64 fails { blood_vsr.Error } {
-    let config: blood_vsr.ClusterConfig = blood_vsr.ClusterConfig.new(3)?
-    let replicas: Vec<blood_vsr.Replica> = [
-        blood_vsr.Replica.new(config, 0)?,
-        blood_vsr.Replica.new(config, 1)?,
-        blood_vsr.Replica.new(config, 2)?,
-    ]
-
-    let queue: Vec<blood_vsr.Envelope> = replicas[0].client_request(1, 1, 0xDEAD_BEEFu64)?
-    while !queue.is_empty() {
-        let wave: Vec<blood_vsr.Envelope> = std.mem.take(mut queue)
-        for env in move wave {
-            let dst: u64 = env.to
-            let out: Vec<blood_vsr.Envelope> = replicas[dst].step(env)
-            for msg in move out {
-                queue.push(move msg)
-            }
-        }
-        blood_vsr.verify_cluster_safety(replicas)?
-    }
-    replicas[2].commit_num()
-}
-```
 
 ## Verification & Benchmarks
 
