@@ -2,7 +2,7 @@
 
 **A pure, deterministic, zero-capability (`caps: []`) Viewstamped Replication (VRR 2012) consensus state machine and multi-node VOPR fault simulator written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production consensus or real-money workloads yet.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended for production consensus or real-money workloads yet.
 
 Every protocol step is modeled as pure message values (`Envelope`) over an in-memory `Replica` state machine with **`caps: []`** in `package.blood` and zero production `needs { ... }` host services — keeping consensus completely isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process`.
 
@@ -47,7 +47,7 @@ blood pkg add github:blood-finance/blood-vsr@v0.1.0 --name blood_vsr
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple Silicon `macos-arm64`) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple Silicon `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · 17/17 VM & `-O3` · `--guard=underflow` · `--asan` |
