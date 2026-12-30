@@ -53,6 +53,8 @@ pub struct SimReport {
     pub messages_reordered: u64
     pub partitions_injected: u64
     pub primary_crashes: u64
+    pub backup_crashes: u64
+    pub recoveries_finished: u64
     pub view_changes_started: u64
     pub client_requests_submitted: u64
     pub max_view: u64
@@ -87,6 +89,18 @@ priv fn find_normal_primary(replicas: [Replica], crashed_until: [u64], tick: u64
         }
     }
     best
+}
+
+priv fn find_online_backup(replicas: [Replica], crashed_until: [u64], tick: u64, start: u64) -> Option<u64> {
+    let n: u64 = replicas.len()
+    for offset in 0..n {
+        let idx: u64 = (start + offset) % n
+        if tick < crashed_until[idx] { continue }
+        if !replicas[idx].is_primary() {
+            return .Some(idx)
+        }
+    }
+    .None
 }
 
 priv fn max_replica_view(replicas: [Replica]) -> u64 {
@@ -139,6 +153,8 @@ pub fn run_vsr_sim(config: SimConfig) -> SimReport fails { Error } {
     let messages_reordered: u64 = 0
     let partitions_injected: u64 = 0
     let primary_crashes: u64 = 0
+    let backup_crashes: u64 = 0
+    let recoveries_finished: u64 = 0
     let view_changes_started: u64 = 0
     let client_requests_submitted: u64 = 0
     let safety_checks: u64 = 0
@@ -147,9 +163,18 @@ pub fn run_vsr_sim(config: SimConfig) -> SimReport fails { Error } {
 
     // =========================================================================
     // Phase 1: Faulty Execution (drops, dups, reorderings, asymmetric partitions,
-    //          primary crash/restart, and view changes)
+    //          primary + backup crash/restart via finish_recovery, and view changes)
     // =========================================================================
     for tick in 0..config.ticks {
+        for i in 0..n {
+            if crashed_until[i] > 0 && tick >= crashed_until[i] {
+                replicas[i].finish_recovery()
+                crashed_until[i] = 0
+                recoveries_finished += 1
+                trace_hash = mix_trace(trace_hash, 25_000 + tick * 11 + i)
+            }
+        }
+
         if tick >= partition_until {
             for k in 0..(n * n) {
                 blocked[k] = false
@@ -195,6 +220,16 @@ pub fn run_vsr_sim(config: SimConfig) -> SimReport fails { Error } {
             if started_any {
                 view_changes_started += 1
                 trace_hash = mix_trace(trace_hash, 30_000 + target_view)
+            }
+        }
+
+        // Inject backup crash/restart (exercises both Normal and mid-ViewChange recovery paths).
+        if config.crash_every >= 2 && (tick % config.crash_every) == (config.crash_every / 2) {
+            if find_online_backup(replicas, crashed_until, tick, rng.pick(n)) is .Some(bid) {
+                replicas[bid].crash_to_recovering()
+                crashed_until[bid] = tick + 6
+                backup_crashes += 1
+                trace_hash = mix_trace(trace_hash, 22_000 + tick * 19 + bid)
             }
         }
 
@@ -271,10 +306,16 @@ pub fn run_vsr_sim(config: SimConfig) -> SimReport fails { Error } {
         blocked[k] = false
     }
     for i in 0..n {
-        crashed_until[i] = 0
+        if crashed_until[i] > 0 {
+            replicas[i].finish_recovery()
+            crashed_until[i] = 0
+            recoveries_finished += 1
+        }
     }
 
-    let heal_probe_submitted: bool = false
+    let heal_probe_op: u64 = 0
+    let heal_probe_req: u64 = 0
+    let heal_probe_hash: u64 = 0
     for htick in 0..config.heal_ticks {
         if htick == 0 && !all_normal_same_view(replicas) {
             let target_view: u64 = max_replica_view(replicas) + 1
@@ -285,14 +326,17 @@ pub fn run_vsr_sim(config: SimConfig) -> SimReport fails { Error } {
             view_changes_started += 1
         }
 
-        if !heal_probe_submitted && all_normal_same_view(replicas) {
+        if heal_probe_op == 0 && all_normal_same_view(replicas) {
             if find_normal_primary(replicas, crashed_until, config.ticks + htick) is .Some(pid) {
                 let req_num: u64 = next_req
                 next_req += 1
-                let msgs: Vec<Envelope> = replicas[pid].client_request(1, req_num, 0xCAFE_BABEu64 ^ req_num)?
+                let payload_hash: u64 = 0xCAFE_BABEu64 ^ req_num
+                let msgs: Vec<Envelope> = replicas[pid].client_request(1, req_num, payload_hash)?
                 push_envelopes(mut in_flight, move msgs, mut messages_sent)
                 client_requests_submitted += 1
-                heal_probe_submitted = true
+                heal_probe_op = replicas[pid].op_num()
+                heal_probe_req = req_num
+                heal_probe_hash = payload_hash
             }
         }
 
@@ -328,8 +372,18 @@ pub fn run_vsr_sim(config: SimConfig) -> SimReport fails { Error } {
     }
 
     if config.heal_ticks > 0 {
-        if !all_normal_same_view(replicas) || min_commit_num != max_commit_num || min_commit_num == 0 {
+        if !all_normal_same_view(replicas)
+            || min_commit_num != max_commit_num
+            || heal_probe_op == 0
+            || min_commit_num < heal_probe_op
+        {
             fail Error.LivenessViolation
+        }
+        for i in 0..n {
+            let entry: LogEntry = replicas[i].committed_log()[heal_probe_op - 1]
+            if entry.client_id != 1 || entry.request_num != heal_probe_req || entry.payload_hash != heal_probe_hash {
+                fail Error.LivenessViolation
+            }
         }
     }
 
@@ -346,6 +400,8 @@ pub fn run_vsr_sim(config: SimConfig) -> SimReport fails { Error } {
         messages_reordered,
         partitions_injected,
         primary_crashes,
+        backup_crashes,
+        recoveries_finished,
         view_changes_started,
         client_requests_submitted,
         max_view,

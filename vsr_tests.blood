@@ -664,6 +664,19 @@ test "crash_to_recovering, finish_recovery, heartbeat_commit, and retransmit_unc
     assert replicas[0].heartbeat_commit().is_empty()
     assert replicas[0].retransmit_uncommitted().is_empty()
     assert (try replicas[0].client_request(1, 2, 888)) == .Err(Error.NotNormal)
+    // Calling finish_recovery on a Normal primary is a true no-op (MUST NOT wipe partial prepare_acks!)
+    let c5: Vec<Replica> = make_cluster(5)?
+    let p5: Vec<Envelope> = c5[0].client_request(1, 1, 555)?
+    let ok5_1: Vec<Envelope> = c5[1].step(p5[0])
+    assert c5[0].step(ok5_1[0]).is_empty()
+    assert c5[0].commit_num() == 0
+    c5[0].finish_recovery()
+    assert c5[0].status() == ReplicaStatus.Normal
+    let ok5_2: Vec<Envelope> = c5[2].step(p5[1])
+    let c5_commits: Vec<Envelope> = c5[0].step(ok5_2[0])
+    assert c5_commits.len() == 4
+    assert c5[0].commit_num() == 1
+
     // Calling finish_recovery on a Normal or ViewChange replica is a no-op
     replicas[1].finish_recovery()
     assert replicas[1].status() == ReplicaStatus.Normal
@@ -731,6 +744,289 @@ test "verify_cluster_safety rejects empty clusters, committed divergence, same-v
     let d_a: Vec<Replica> = make_cluster(3)?
     let d_b: Vec<Replica> = make_cluster(3)?
     assert (try verify_cluster_safety([d_a[0].clone(), d_b[0].clone()])) == .Err(Error.SafetyViolation)
+
+    // Normal replica with mismatched normal_view != view -> SafetyViolation
+    let bad_normal_view_mismatch: Replica = Replica {
+        status: ReplicaStatus.Normal,
+        view: 1,
+        normal_view: 0,
+        ..ok_r.clone()
+    }
+    assert (try verify_cluster_safety([bad_normal_view_mismatch])) == .Err(Error.SafetyViolation)
+}
+
+// =============================================================================
+// 5b. Hardening Regression Tests (Recovery, StartView Monotonicity, Probe Liveness)
+// =============================================================================
+
+test "finish_recovery restores ViewChange (not Normal) when crashed mid-view-change and Prepare guards normal_view" {
+    let replicas: Vec<Replica> = make_cluster(3)?
+
+    // Commit op 1 (0x1111) in view 0 on replicas 0 and 1; replica 2 lags at op 0.
+    let p1: Vec<Envelope> = replicas[0].client_request(1, 1, 0x1111u64)?
+    let ok1: Vec<Envelope> = replicas[1].step(p1[0])
+    let c1: Vec<Envelope> = replicas[0].step(ok1[0])
+    let _ = replicas[1].step(c1[0])
+    assert replicas[0].commit_num() == 1 && replicas[1].commit_num() == 1
+    assert replicas[2].op_num() == 0 && replicas[2].commit_num() == 0
+
+    // Replica 2 (designated primary for view 2) enters ViewChange(2) with empty log, then crashes and recovers.
+    let _ = replicas[2].start_view_change(2)?
+    assert replicas[2].view() == 2 && replicas[2].normal_view() == 0
+    assert replicas[2].status() == ReplicaStatus.ViewChange
+    replicas[2].crash_to_recovering()
+    assert replicas[2].status() == ReplicaStatus.Recovering
+    replicas[2].finish_recovery()
+    // MUST restore ViewChange (NOT Normal!) so it cannot admit divergent view-2 ops without DoViewChange quorum.
+    assert replicas[2].status() == ReplicaStatus.ViewChange
+    assert replicas[2].view() == 2 && replicas[2].normal_view() == 0
+    assert (try replicas[2].client_request(2, 1, 0x9999u64)) == .Err(Error.NotNormal)
+
+    // Backup 1 also enters ViewChange(2), crashes, and recovers -> MUST restore ViewChange and ignore Prepare(view=2).
+    let _ = replicas[1].start_view_change(2)?
+    replicas[1].crash_to_recovering()
+    replicas[1].finish_recovery()
+    assert replicas[1].status() == ReplicaStatus.ViewChange
+    assert replicas[1].view() == 2 && replicas[1].normal_view() == 0
+    let fake_v2_entry: LogEntry = LogEntry { op: 2, view: 2, client_id: 2, request_num: 1, payload_hash: 0x9999u64 }
+    assert replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.Prepare { view: 2, op: 2, commit: 1, entry: fake_v2_entry },
+    }).is_empty()
+    assert replicas[1].op_num() == 1
+
+    // Defense-in-depth: even a corrupted Normal replica with normal_view != view ignores Prepare.
+    let corrupted_backup: Replica = Replica {
+        status: ReplicaStatus.Normal,
+        view: 2,
+        normal_view: 0,
+        ..replicas[1].clone()
+    }
+    assert corrupted_backup.step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.Prepare { view: 2, op: 2, commit: 1, entry: fake_v2_entry },
+    }).is_empty()
+    assert corrupted_backup.op_num() == 1
+
+    // A backup recovered back into ViewChange(2) CAN still complete view 2 via a legitimate StartView(2).
+    let valid_op1: LogEntry = replicas[0].committed_log()[0]
+    let sv2_out: Vec<Envelope> = replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.StartView { view: 2, op_num: 1, commit_num: 1, log: [valid_op1] },
+    })
+    assert sv2_out.is_empty()
+    assert replicas[1].status() == ReplicaStatus.Normal
+    assert replicas[1].view() == 2 && replicas[1].normal_view() == 2
+    assert replicas[1].commit_num() == 1
+    verify_cluster_safety(replicas)?
+}
+
+test "StartView rejects view <= normal_view while Recovering and rejects committed-prefix mismatch or truncation" {
+    let replicas: Vec<Replica> = make_cluster(3)?
+
+    // Move cluster to view 1 (empty log) and capture the legitimate StartView(view=1) sent to replica 2.
+    let vc1: Vec<Envelope> = replicas[1].start_view_change(1)?
+    deliver_all(mut replicas, move vc1)?
+    for i in 0..3 {
+        assert replicas[i].status() == ReplicaStatus.Normal
+        assert replicas[i].view() == 1 && replicas[i].normal_view() == 1
+    }
+    let dup_sv_v1: Envelope = Envelope {
+        from: 1,
+        to: 2,
+        msg: VsrMessage.StartView { view: 1, op_num: 0, commit_num: 0, log: [] },
+    }
+
+    // Commit op 1 (0xAAAA) in view 1 across all 3 replicas.
+    let p1: Vec<Envelope> = replicas[1].client_request(1, 1, 0xAAAAu64)?
+    deliver_all(mut replicas, move p1)?
+    assert replicas[2].op_num() == 1 && replicas[2].commit_num() == 1
+
+    // Crash backup 2 -> Recovering at view=1, normal_view=1, commit_num=1.
+    replicas[2].crash_to_recovering()
+    assert replicas[2].status() == ReplicaStatus.Recovering
+
+    // Duplicated StartView for view == normal_view (1) MUST be ignored (no committed log truncation!).
+    assert replicas[2].step(dup_sv_v1).is_empty()
+    assert replicas[2].status() == ReplicaStatus.Recovering
+    assert replicas[2].op_num() == 1 && replicas[2].commit_num() == 1
+    assert replicas[2].committed_log()[0].payload_hash == 0xAAAAu64
+
+    // Higher-view StartView (view=2) with truncated log (op_num < commit_num) MUST be ignored.
+    assert replicas[2].step(Envelope {
+        from: 2,
+        to: 2,
+        msg: VsrMessage.StartView { view: 2, op_num: 0, commit_num: 0, log: [] },
+    }).is_empty()
+    assert replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.StartView { view: 2, op_num: 0, commit_num: 0, log: [] },
+    }).is_empty()
+    assert replicas[1].view() == 1 && replicas[1].commit_num() == 1
+
+    // Higher-view StartView (view=2) with conflicting committed entry MUST be ignored.
+    let bad_entry: LogEntry = LogEntry { op: 1, view: 1, client_id: 1, request_num: 1, payload_hash: 0xBBBBu64 }
+    assert replicas[1].step(Envelope {
+        from: 2,
+        to: 1,
+        msg: VsrMessage.StartView { view: 2, op_num: 1, commit_num: 1, log: [bad_entry] },
+    }).is_empty()
+    assert replicas[1].view() == 1 && replicas[1].committed_log()[0].payload_hash == 0xAAAAu64
+
+    // Valid higher-view StartView (view=3, primary=0) with matching committed prefix succeeds even while Recovering.
+    let good_entry: LogEntry = replicas[2].committed_log()[0]
+    let ok_sv3: Vec<Envelope> = replicas[2].step(Envelope {
+        from: 0,
+        to: 2,
+        msg: VsrMessage.StartView { view: 3, op_num: 1, commit_num: 1, log: [good_entry] },
+    })
+    assert ok_sv3.is_empty()
+    assert replicas[2].status() == ReplicaStatus.Normal
+    assert replicas[2].view() == 3 && replicas[2].normal_view() == 3
+    assert replicas[2].commit_num() == 1
+    assert replicas[2].committed_log()[0].payload_hash == 0xAAAAu64
+    verify_cluster_safety(replicas)?
+}
+
+test "StartView preserves local commit_num watermark across view handover and still emits PrepareOk for new primary" {
+    let replicas: Vec<Replica> = make_cluster(3)?
+
+    // Primary 0 submits op 1 (0xCAFE), gets PrepareOk from backup 1, and commits locally (commit_num = 1).
+    // Commit(1) is NOT delivered to backup 1, and replica 2 has op_num = 0.
+    let p1: Vec<Envelope> = replicas[0].client_request(1, 1, 0xCAFEu64)?
+    let ok1: Vec<Envelope> = replicas[1].step(p1[0])
+    let _ = replicas[0].step(ok1[0])
+    assert replicas[0].op_num() == 1 && replicas[0].commit_num() == 1
+    assert replicas[1].op_num() == 1 && replicas[1].commit_num() == 0
+    assert replicas[2].op_num() == 0 && replicas[2].commit_num() == 0
+
+    // Replicas 1 and 2 (partitioned from replica 0) change to view 1; new primary 1 installs op 1 with commit_num = 0.
+    let svc1: Vec<Envelope> = replicas[1].start_view_change(1)?
+    let svc2: Vec<Envelope> = replicas[2].start_view_change(1)?
+    let q: Vec<Envelope> = []
+    let sv_to_r0: Vec<Envelope> = []
+    for m in move svc1 { if m.to != 0 { q.push(move m) } }
+    for m in move svc2 { if m.to != 0 { q.push(move m) } }
+    while !q.is_empty() {
+        let wave: Vec<Envelope> = std.mem.take(mut q)
+        for env in move wave {
+            if env.to == 0 {
+                sv_to_r0.push(move env)
+                continue
+            }
+            let out: Vec<Envelope> = replicas[env.to].step(env)
+            for m in move out {
+                if m.to == 0 {
+                    sv_to_r0.push(move m)
+                } else {
+                    q.push(move m)
+                }
+            }
+        }
+    }
+    assert replicas[1].status() == ReplicaStatus.Normal && replicas[1].view() == 1
+    assert replicas[1].op_num() == 1
+
+    // Construct the exact StartView(view=1, op_num=1, commit_num=0, log=[op1]) from primary 1 to former primary 0.
+    let sv_msg: Envelope = Envelope {
+        from: 1,
+        to: 0,
+        msg: VsrMessage.StartView {
+            view: 1,
+            op_num: 1,
+            commit_num: 0,
+            log: [replicas[0].committed_log()[0]],
+        },
+    }
+    let acks_from_r0: Vec<Envelope> = replicas[0].step(sv_msg)
+    // Former primary 0 MUST keep its monotonic commit_num == 1 (NOT regress to 0!)
+    assert replicas[0].status() == ReplicaStatus.Normal
+    assert replicas[0].view() == 1 && replicas[0].normal_view() == 1
+    assert replicas[0].commit_num() == 1
+    assert replicas[0].committed_log()[0].payload_hash == 0xCAFEu64
+    // AND must still send PrepareOk(view=1, op=1) so primary 1 can advance its commit watermark!
+    assert acks_from_r0.len() == 1
+    assert acks_from_r0[0].msg == VsrMessage.PrepareOk { view: 1, op: 1, replica_id: 0 }
+    verify_cluster_safety(replicas)?
+}
+
+test "VOPR post-heal liveness verifies the specific post-heal probe op committed and exercises backup crashes and recoveries" {
+    // Phase 1 commits many ops cleanly (0% faults), so min_commit_num > 0 BEFORE Phase 2 starts.
+    // With heal_ticks: 1, the post-heal probe is submitted at htick 0 but cannot commit in 1 tick -> MUST fail LivenessViolation!
+    assert (try run_vsr_sim(SimConfig {
+        seed: 77,
+        replica_count: 3,
+        ticks: 10,
+        heal_ticks: 1,
+        drop_pct: 0,
+        dup_pct: 0,
+        reorder_pct: 0,
+        partition_every: 0,
+        partition_duration: 0,
+        crash_every: 0,
+        view_change_every: 0,
+        client_req_every: 1,
+    })) == .Err(Error.LivenessViolation)
+
+    // With sufficient heal_ticks (4), the post-heal probe commits on every replica!
+    let healed: SimReport = run_vsr_sim(SimConfig {
+        seed: 77,
+        replica_count: 3,
+        ticks: 10,
+        heal_ticks: 4,
+        drop_pct: 0,
+        dup_pct: 0,
+        reorder_pct: 0,
+        partition_every: 0,
+        partition_duration: 0,
+        crash_every: 0,
+        view_change_every: 0,
+        client_req_every: 1,
+    })?
+    assert healed.client_requests_submitted == 11
+    assert healed.min_commit_num == 11 && healed.max_commit_num == 11
+
+    // Crash/recovery coverage: primary crashes, backup crashes (incl. mid-ViewChange), and finish_recovery restarts all occur.
+    let crashed: SimReport = run_vsr_sim(SimConfig {
+        seed: 314,
+        replica_count: 3,
+        ticks: 80,
+        heal_ticks: 30,
+        drop_pct: 10,
+        dup_pct: 10,
+        reorder_pct: 20,
+        partition_every: 30,
+        partition_duration: 8,
+        crash_every: 20,
+        view_change_every: 10,
+        client_req_every: 3,
+    })?
+    assert crashed.primary_crashes > 0
+    assert crashed.backup_crashes > 0
+    assert crashed.recoveries_finished >= crashed.primary_crashes + crashed.backup_crashes
+    assert crashed.min_commit_num == crashed.max_commit_num && crashed.min_commit_num > 0
+
+    // Exact boundary crash_every: 2 exercises both primary and backup crash cadences.
+    let rapid_crash: SimReport = run_vsr_sim(SimConfig {
+        seed: 5,
+        replica_count: 3,
+        ticks: 12,
+        heal_ticks: 20,
+        drop_pct: 0,
+        dup_pct: 0,
+        reorder_pct: 0,
+        partition_every: 0,
+        partition_duration: 0,
+        crash_every: 2,
+        view_change_every: 0,
+        client_req_every: 2,
+    })?
+    assert rapid_crash.backup_crashes > 0 && rapid_crash.recoveries_finished > 0
+    assert rapid_crash.min_commit_num == rapid_crash.max_commit_num && rapid_crash.min_commit_num > 0
 }
 
 // =============================================================================
@@ -766,27 +1062,29 @@ test "run_vsr_sim validates config and reproduces bit-identical SimReport on 3-n
         seed: 2026,
         replica_count: 3,
         ticks_executed: 240,
-        messages_sent: 424,
-        messages_delivered: 375,
-        messages_dropped: 100,
-        messages_duplicated: 51,
-        messages_reordered: 23,
+        messages_sent: 367,
+        messages_delivered: 291,
+        messages_dropped: 113,
+        messages_duplicated: 37,
+        messages_reordered: 17,
         partitions_injected: 4,
-        primary_crashes: 2,
+        primary_crashes: 1,
+        backup_crashes: 3,
+        recoveries_finished: 4,
         view_changes_started: 6,
-        client_requests_submitted: 47,
+        client_requests_submitted: 38,
         max_view: 6,
-        max_commit_num: 39,
-        min_commit_num: 39,
+        max_commit_num: 32,
+        min_commit_num: 32,
         safety_checks: 240,
-        trace_hash: 2596800249328257077u64,
+        trace_hash: 1771718344503247154u64,
     }
     assert r1.replica_count == 3
     assert r1.ticks_executed == 240
     assert r1.safety_checks == 240
     assert r1.messages_sent > 0 && r1.messages_delivered > 0
     assert r1.messages_dropped > 0 && r1.messages_duplicated > 0 && r1.messages_reordered > 0
-    assert r1.partitions_injected > 0 && r1.primary_crashes > 0 && r1.view_changes_started > 0
+    assert r1.partitions_injected > 0 && r1.primary_crashes > 0 && r1.backup_crashes > 0 && r1.recoveries_finished > 0 && r1.view_changes_started > 0
     assert r1.client_requests_submitted > 0
     assert r1.max_view > 0
     assert r1.min_commit_num == r1.max_commit_num && r1.min_commit_num > 0
@@ -834,6 +1132,8 @@ test "run_vsr_sim validates config and reproduces bit-identical SimReport on 3-n
     assert zero_faults.messages_reordered == 0
     assert zero_faults.partitions_injected == 0
     assert zero_faults.primary_crashes == 0
+    assert zero_faults.backup_crashes == 0
+    assert zero_faults.recoveries_finished == 0
     assert zero_faults.view_changes_started == 0
     assert zero_faults.client_requests_submitted == 11
     assert zero_faults.min_commit_num == 11 && zero_faults.max_commit_num == 11
@@ -911,13 +1211,26 @@ test "fuzz Replica.step never traps or violates per-replica invariants on arbitr
 
     let steps: u64 = t.pick(24) + 1
     for _ in 0..steps {
+        let prev_view: u64 = r.view()
+        let prev_normal_view: u64 = r.normal_view()
+        let prev_commit: u64 = r.commit_num()
+        let prev_committed: Vec<LogEntry> = []
+        let clog_before: [LogEntry] = r.committed_log()
+        for ci in 0..clog_before.len() {
+            prev_committed.push(clog_before[ci])
+        }
+
         let from: u64 = t.pick(5)
         let to: u64 = t.pick(5)
-        let kind: u64 = t.pick(9)
+        let kind: u64 = t.pick(11)
         if kind == 7 {
             let _ = try r.client_request(t.pick(4), t.pick(5), t.pick(1000))
         } else if kind == 8 {
             let _ = try r.start_view_change(t.pick(6))
+        } else if kind == 9 {
+            r.crash_to_recovering()
+        } else if kind == 10 {
+            r.finish_recovery()
         } else {
             let view: u64 = t.pick(5)
             let op: u64 = t.pick(6)
@@ -976,7 +1289,14 @@ test "fuzz Replica.step never traps or violates per-replica invariants on arbitr
         assert r.op_num() == r.full_log().len()
         assert r.commit_num() <= r.op_num()
         assert r.normal_view() <= r.view()
+        assert r.status() != ReplicaStatus.Normal || r.normal_view() == r.view()
+        assert r.view() >= prev_view
+        assert r.normal_view() >= prev_normal_view
+        assert r.commit_num() >= prev_commit
         assert r.committed_log().len() == r.commit_num()
+        for ci in 0..prev_commit {
+            assert r.committed_log()[ci] == prev_committed[ci]
+        }
     }
     assert seed < std.u64.MAX
 }

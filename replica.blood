@@ -130,12 +130,17 @@ pub fn Replica.crash_to_recovering(mut r: Replica) {
     r.dvc_received.clear()
 }
 
-/// Transitions a `Recovering` replica back into `Normal` status with its durable state intact
-/// (for backups rejoining an unchanged view; primary resets volatile ack tracking).
+/// Transitions a `Recovering` replica back into `Normal` only if it had already installed its
+/// current view (`r.normal_view == r.view`); otherwise restores `ViewChange`, preserving durable
+/// `view`, `normal_view`, `log`, and `commit_num`.
 pub fn Replica.finish_recovery(mut r: Replica) {
     if r.status != ReplicaStatus.Recovering { return }
-    r.status = ReplicaStatus.Normal
     r.prepare_acks = Map.new()
+    if r.normal_view == r.view {
+        r.status = ReplicaStatus.Normal
+    } else {
+        r.status = ReplicaStatus.ViewChange
+    }
 }
 
 /// Primary-only periodic `Commit` heartbeat enabling lagging backups to detect missing ops and repair via `RequestPrepare`.
@@ -407,7 +412,7 @@ pub fn Replica.step(mut r: Replica, env: Envelope) -> Vec<Envelope> {
     }
     match env.msg {
         VsrMessage.Prepare { view, op, commit, entry } => {
-            if r.status != ReplicaStatus.Normal || view != r.view || r.is_primary() {
+            if r.status != ReplicaStatus.Normal || view != r.view || r.normal_view != r.view || r.is_primary() {
                 return []
             }
             if op == 0 || entry.op != op || entry.view > view {
@@ -617,18 +622,23 @@ pub fn Replica.step(mut r: Replica, env: Envelope) -> Vec<Envelope> {
         }
 
         VsrMessage.StartView { view, op_num, commit_num, log } => {
-            if view < r.view {
+            if view < r.view || view <= r.normal_view {
                 return []
             }
             let primary: u64 = r.config.primary_for_view(view)
             if env.from != primary {
                 return []
             }
-            if view == r.view && r.status == ReplicaStatus.Normal {
-                return []
-            }
             if !is_valid_log_for_view(log, op_num, commit_num, view) {
                 return []
+            }
+            if op_num < r.commit_num {
+                return []
+            }
+            for i in 0..r.commit_num {
+                if log[i] != r.log[i] {
+                    return []
+                }
             }
 
             r.view = view
@@ -636,7 +646,7 @@ pub fn Replica.step(mut r: Replica, env: Envelope) -> Vec<Envelope> {
             r.status = ReplicaStatus.Normal
             r.log = log.clone()
             r.op_num = op_num
-            r.commit_num = commit_num
+            r.commit_num = std.num.max(r.commit_num, commit_num)
             r.prepare_acks = Map.new()
             r.svc_voters.clear()
             r.dvc_sent_for_view = false
@@ -644,7 +654,7 @@ pub fn Replica.step(mut r: Replica, env: Envelope) -> Vec<Envelope> {
             r.rebuild_client_ops()
 
             let out: Vec<Envelope> = []
-            for op in (r.commit_num + 1)..=r.op_num {
+            for op in (commit_num + 1)..=r.op_num {
                 out.push(Envelope {
                     from: r.replica_id,
                     to: primary,
@@ -672,6 +682,9 @@ pub fn verify_cluster_safety(replicas: [Replica]) fails { Error } {
     for i in 0..replicas.len() {
         let r: Replica = replicas[i]
         if r.op_num != r.log.len() || r.commit_num > r.op_num || r.normal_view > r.view {
+            fail Error.SafetyViolation
+        }
+        if r.status == ReplicaStatus.Normal && r.normal_view != r.view {
             fail Error.SafetyViolation
         }
         for k in 0..r.log.len() {
