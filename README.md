@@ -1,10 +1,30 @@
-# `blood-vsr`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-vsr — Deterministic Viewstamped Replication (VRR 2012) state machine & VOPR simulator" width="100%" />
+  </picture>
+</div>
 
-**A pure, deterministic, zero-capability (`caps: []`) Viewstamped Replication (VRR 2012) consensus state machine and multi-node VOPR fault simulator written in [Blood](https://github.com/anomalyco/blood).**
+<p align="center">
+  <strong>Deterministic Viewstamped Replication (VRR 2012) state machine &amp; VOPR simulator.</strong>
+</p>
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended for production consensus or real-money workloads yet.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-none%20%5B%5D-dc2626?style=flat-square" alt="caps: []" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-93.10%25-238636?style=flat-square" alt="Mutation kill rate 93.10%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
 
-Every protocol step is modeled as pure message values (`Envelope`) over an in-memory `Replica` state machine with **`caps: []`** in `package.blood` and zero production `needs { ... }` host services — keeping consensus completely isolated from `.Net`, `.Fs`, `.Clock`, `.Env`, and `.Process`.
+<p align="center">
+  <a href="#worked-demo-pure-3-node-commit--continuous-safety-verification">Scorecard</a> ·
+  <a href="#install">Quickstart</a> ·
+  <a href="https://github.com/blood-finance">Blood Finance Org</a>
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Worked Demo: Pure 3-Node Commit + Continuous Safety Verification
 
