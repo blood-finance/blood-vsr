@@ -63,6 +63,25 @@ pub fn run_3_node_commit() -> u64 fails { blood_vsr.Error } {
 blood pkg add github:blood-finance/blood-vsr@v0.1.0 --name blood_vsr
 ```
 
+Or pin directly in `package.blood` with zero ambient capabilities:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_vsr"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-vsr"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_vsr
+```
+
 > Star `blood-vsr` if you want a pure zero-I/O Viewstamped Replication state machine and 3/5-node VOPR simulator in Blood.
 
 ## Verification & Performance Scorecard
@@ -123,7 +142,7 @@ blood bench --samples 10 --min-ms 150
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
